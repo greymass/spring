@@ -13,7 +13,7 @@ namespace {
 const std::set<std::string> known_points = {
     "buffer_synced",  "abi_synced",   "core_synced",       "manifest_renamed",
     "manifest_dir_synced", "published_renamed", "segment_reclaimed", "slice_rotated", "abi_initialized",
-    "core_binding_written", "chain_id_core_written",
+    "core_binding_written", "chain_id_core_written", "recovery_published",
 };
 
 std::optional<fault_spec>                         active;

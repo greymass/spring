@@ -9,6 +9,11 @@
 
 #include <zstd.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -420,7 +425,73 @@ BOOST_AUTO_TEST_CASE(shared_crashed_store_fixtures) {
          }
       }
    }
-   BOOST_TEST(cases == 17u);
+   BOOST_TEST(cases == 18u);
+}
+
+fs::path interrupted_reset(const fc::temp_directory& tmp) {
+   const fs::path fixture = fs::path(ROBOROVSKI_FIXTURE_DIR) / "recovery" / "reset-interrupted-before-abi-index";
+   const fs::path core    = tmp.path() / "core";
+   fs::copy(fixture / "before" / "core", core, fs::copy_options::recursive);
+   const auto m  = manifest::read(core);
+   const auto pv = manifest::parse(bytes_of(published_path(core)));
+   BOOST_REQUIRE(m);
+   BOOST_REQUIRE(m->epoch == 2u);
+   BOOST_REQUIRE(m->head == 10000u);
+   BOOST_REQUIRE(pv.epoch == 1u);
+   BOOST_REQUIRE(fs::exists(core / slice_dir_name(1)));
+   return core;
+}
+
+ino_t inode_of(const fs::path& p) {
+   struct stat st {};
+   BOOST_REQUIRE(::stat(p.c_str(), &st) == 0);
+   return st.st_ino;
+}
+
+BOOST_AUTO_TEST_CASE(finishing_a_reset_keeps_reader_mappings) {
+   fc::temp_directory tmp;
+   const fs::path     core  = interrupted_reset(tmp);
+   const fs::path     index = core / "abis" / "abis.index";
+   const auto         before = bytes_of(index);
+   BOOST_REQUIRE(before.size() > static_cast<size_t>(::getpagesize()));
+   const ino_t ino = inode_of(index);
+
+   int fd = ::open(index.c_str(), O_RDONLY);
+   BOOST_REQUIRE(fd >= 0);
+   void* mapped = ::mmap(nullptr, before.size(), PROT_READ, MAP_SHARED, fd, 0);
+   ::close(fd);
+   BOOST_REQUIRE(mapped != MAP_FAILED);
+
+   {
+      store s(core, core / "abis", {}, store_log);
+      BOOST_TEST(s.opened().abi_cut);
+      BOOST_TEST(s.committed().head == 10000u);
+   }
+   std::vector<char> seen(before.size());
+   std::memcpy(seen.data(), mapped, seen.size());
+   ::munmap(mapped, before.size());
+   BOOST_TEST((seen == before));
+   BOOST_TEST(inode_of(index) != ino);
+
+   const auto m = manifest::read(core);
+   BOOST_REQUIRE(m);
+   BOOST_TEST(fs::file_size(index) == uint64_t(m->abi_index_len) * 20);
+   BOOST_TEST((bytes_of(published_path(core)) == m->serialize()));
+   BOOST_TEST(!fs::exists(core / slice_dir_name(1)));
+}
+
+BOOST_AUTO_TEST_CASE(recovery_publishes_before_removing_history) {
+   fc::temp_directory tmp;
+   const fs::path     core      = interrupted_reset(tmp);
+   const auto         abi_index = bytes_of(core / "abis" / "abis.index");
+   const auto         abi_data  = bytes_of(core / "abis" / "abis.dat");
+   open_killed_at(core, {}, "recovery_published");
+   const auto pv = manifest::parse(bytes_of(published_path(core)));
+   BOOST_TEST(pv.epoch == 2u);
+   BOOST_TEST(pv.head == 10000u);
+   BOOST_TEST(fs::exists(core / slice_dir_name(1)));
+   BOOST_TEST((bytes_of(core / "abis" / "abis.index") == abi_index));
+   BOOST_TEST((bytes_of(core / "abis" / "abis.dat") == abi_data));
 }
 
 BOOST_AUTO_TEST_CASE(fault_specs_parse) {

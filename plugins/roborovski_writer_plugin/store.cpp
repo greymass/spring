@@ -54,6 +54,7 @@ void store::load(const hash_bytes& chain_id) {
    remove_stray_temps(core_root / CONTROL_DIR_NAME, PUBLISHED_NAME);
    remove_stray_temps(core_root, BINDING_NAME);
    remove_stray_temps(abi_root, BINDING_NAME);
+   remove_stray_temps(abi_root, "abis.index");
 
    auto m    = manifest::read(core_root);
    auto pair = resolve_binding_pair(binding::read(core_root), binding::read(abi_root), m.has_value());
@@ -100,8 +101,12 @@ void store::write_bindings(const char* between) {
 }
 
 void store::recover() {
-   report.core =
-       truncate_core_to(core_root, {current.head, current.slice_data_end, current.slice_index_len}, &current.head_id);
+   // Readers must leave an interrupted reset's old epoch before anything above the new head is removed.
+   report.core = truncate_core_to(core_root, {current.head, current.slice_data_end, current.slice_index_len},
+                                  &current.head_id, [&] {
+                                     write_file_replace(published_path(core_root), current.serialize());
+                                     fault_point("recovery_published", current.head);
+                                  });
    if (report.core.changed())
       fc_ilog(log, "Recovered core storage to committed block ${b}: removed ${s} uncommitted slices, ${d} data bytes, "
                    "${i} index entries",

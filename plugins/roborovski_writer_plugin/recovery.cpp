@@ -285,7 +285,8 @@ std::filesystem::path slice_path(const std::filesystem::path& core_root, uint32_
    return core_root / slice_dir_name(slice_num);
 }
 
-truncate_report truncate_core_to(const std::filesystem::path& base, const core_bounds& b, const hash_bytes* head_id) {
+truncate_report truncate_core_to(const std::filesystem::path& base, const core_bounds& b, const hash_bytes* head_id,
+                                 const std::function<void()>& before_changes) {
    truncate_report report;
    const auto      dirs       = list_slice_dirs(base);
    const uint32_t  head_slice = slice_of(b.head);
@@ -301,6 +302,8 @@ truncate_report truncate_core_to(const std::filesystem::path& base, const core_b
                                          std::to_string(head_slice) + " is missing");
       check_committed_slice(head->path, head_slice, b, head_id);
    }
+   if (before_changes)
+      before_changes();
 
    for (const auto& d : dirs) {
       if (b.head == 0 || d.num > head_slice) {
@@ -369,12 +372,15 @@ bool truncate_abi_to(const std::filesystem::path& abi_root, uint64_t data_end, u
                                       " index bytes, manifest commits " + std::to_string(data_end) + " and " +
                                       std::to_string(want_index));
    bool cut = false;
-   if (ds > data_end) {
-      truncate_and_sync(data_path, data_end);
+   if (is > want_index) {
+      // Readers map abis.index, so it is replaced by rename and never shortened in place.
+      auto index = read_file(index_path);
+      index.resize(want_index);
+      write_file_atomic_durable(index_path, index);
       cut = true;
    }
-   if (is > want_index) {
-      truncate_and_sync(index_path, want_index);
+   if (ds > data_end) {
+      truncate_and_sync(data_path, data_end);
       cut = true;
    }
    return cut;
