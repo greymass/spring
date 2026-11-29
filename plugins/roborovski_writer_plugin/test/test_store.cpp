@@ -288,6 +288,89 @@ BOOST_AUTO_TEST_CASE(roots_of_different_stores_are_refused) {
    BOOST_CHECK_THROW(store(tmp.path() / "a", tmp.path() / "a", {}, store_log), layout_exception);
 }
 
+struct killed {};
+
+void open_killed_at(const fs::path& core, const hash_bytes& chain, const std::string& at) {
+   observer_guard g([&](const char* point, uint32_t) {
+      if (at == point)
+         throw killed{};
+   });
+   BOOST_CHECK_THROW(store(core, core / "abis", chain, store_log), killed);
+}
+
+BOOST_AUTO_TEST_CASE(an_interrupted_initial_binding_is_finished) {
+   for (const bool known : {false, true}) {
+      fc::temp_directory tmp;
+      const fs::path     core = tmp.path() / "core";
+      hash_bytes         chain{};
+      if (known)
+         chain.fill(0x5a);
+      open_killed_at(core, chain, "core_binding_written");
+      const auto first = binding::read(core);
+      BOOST_REQUIRE(first);
+      BOOST_TEST(!binding::read(core / "abis"));
+      BOOST_TEST(!manifest::read(core));
+
+      store s(core, core / "abis", chain, store_log);
+      BOOST_TEST(s.opened().adopted);
+      const auto cb = binding::read(core);
+      const auto ab = binding::read(core / "abis");
+      BOOST_REQUIRE(ab);
+      check_binding_pair(*cb, *ab);
+      BOOST_TEST((cb->core_uuid == first->core_uuid));
+      BOOST_TEST((cb->chain_id == chain));
+      append_range(s, 2, 30);
+      BOOST_TEST(s.commit());
+   }
+}
+
+BOOST_AUTO_TEST_CASE(an_interrupted_chain_id_record_is_finished) {
+   for (const bool restart_knows_chain : {false, true}) {
+      fc::temp_directory tmp;
+      const fs::path     core = tmp.path() / "core";
+      {
+         store s(core, core / "abis", {}, store_log);
+         append_range(s, 2, 30);
+         s.commit();
+      }
+      const auto before = history_files(core);
+      hash_bytes chain;
+      chain.fill(0x77);
+      open_killed_at(core, chain, "chain_id_core_written");
+      BOOST_TEST((binding::read(core)->chain_id == chain));
+      BOOST_TEST(!binding::read(core / "abis")->chain_known());
+
+      store s(core, core / "abis", restart_knows_chain ? chain : hash_bytes{}, store_log);
+      BOOST_TEST(!s.opened().adopted);
+      BOOST_TEST(s.committed().head == 30u);
+      BOOST_TEST((binding::read(core)->chain_id == chain));
+      BOOST_TEST((binding::read(core / "abis")->chain_id == chain));
+      BOOST_TEST((history_files(core) == before));
+   }
+}
+
+BOOST_AUTO_TEST_CASE(unrelated_bindings_stay_refused) {
+   fc::temp_directory tmp;
+   { store b(tmp.path() / "b", tmp.path() / "b-abis", {}, store_log); }
+   fs::create_directories(tmp.path() / "bare");
+   BOOST_CHECK_THROW(store(tmp.path() / "bare", tmp.path() / "b-abis", {}, store_log), binding_exception);
+   BOOST_TEST(!binding::read(tmp.path() / "bare"));
+
+   fs::remove(binding_path(tmp.path() / "b-abis"));
+   BOOST_CHECK_THROW(store(tmp.path() / "b", tmp.path() / "b-abis", {}, store_log), binding_exception);
+   BOOST_TEST(!binding::read(tmp.path() / "b-abis"));
+
+   { store c(tmp.path() / "c", tmp.path() / "c-abis", {}, store_log); }
+   for (const auto& [root, fill] : {std::pair{tmp.path() / "c", 1}, std::pair{tmp.path() / "c-abis", 2}}) {
+      auto b = *binding::read(root);
+      b.chain_id.fill(fill);
+      b.write(root);
+   }
+   const auto before = bytes_of(binding_path(tmp.path() / "c-abis"));
+   BOOST_CHECK_THROW(store(tmp.path() / "c", tmp.path() / "c-abis", {}, store_log), binding_exception);
+   BOOST_TEST((bytes_of(binding_path(tmp.path() / "c-abis")) == before));
+}
+
 BOOST_AUTO_TEST_CASE(abi_floor_is_committed) {
    fc::temp_directory tmp;
    const fs::path     core = tmp.path() / "core";
@@ -337,7 +420,7 @@ BOOST_AUTO_TEST_CASE(shared_crashed_store_fixtures) {
          }
       }
    }
-   BOOST_TEST(cases == 12u);
+   BOOST_TEST(cases == 17u);
 }
 
 BOOST_AUTO_TEST_CASE(fault_specs_parse) {

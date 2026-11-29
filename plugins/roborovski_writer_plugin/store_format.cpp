@@ -179,6 +179,40 @@ void check_binding_pair(const binding& core, const binding& abi) {
                               std::to_string(abi.slice_span));
 }
 
+binding_pair resolve_binding_pair(std::optional<binding> core, std::optional<binding> abi, bool have_manifest) {
+   if (!core && !abi) {
+      if (have_manifest)
+         throw binding_exception("a manifest exists but the storage roots have no binding");
+      return {};
+   }
+   if (!core)
+      throw binding_exception("the ABI root is bound to store " + format_uuid(abi->core_uuid) + "/" +
+                              format_uuid(abi->abi_uuid) +
+                              " but the core root has no binding; they belong to different stores");
+   if (!abi) {
+      if (have_manifest)
+         throw binding_exception(
+             "the core root holds a manifest but the ABI root has no binding; restore the ABI cache that belongs to "
+             "store " +
+             format_uuid(core->core_uuid) + "/" + format_uuid(core->abi_uuid));
+      if (core->role != binding_role::core)
+         throw binding_exception("the core root holds an ABI binding");
+      binding pair = *core;
+      pair.role    = binding_role::abi;
+      return {core, pair, true};
+   }
+   binding_pair out{core, abi, false};
+   if (out.core->chain_known() != out.abi->chain_known()) {
+      if (out.core->chain_known())
+         out.abi->chain_id = out.core->chain_id;
+      else
+         out.core->chain_id = out.abi->chain_id;
+      out.rewrite = true;
+   }
+   check_binding_pair(*out.core, *out.abi);
+   return out;
+}
+
 uuid_type new_uuid() {
    std::random_device rd;
    uuid_type          u;

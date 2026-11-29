@@ -25,9 +25,8 @@ store::store(const std::filesystem::path& core_dir, const std::filesystem::path&
       recover();
    else
       adopt();
-   if (chain_id_unsaved) {
-      core_bind.write(core_root);
-      abi_bind.write(abi_root);
+   if (bindings_unsaved) {
+      write_bindings("chain_id_core_written");
       fc_ilog(log, "Recorded chain ID ${c} in the store binding", ("c", hex(core_bind.chain_id.data(), 32)));
    }
    pending_floor = current.abi_floor;
@@ -56,25 +55,20 @@ void store::load(const hash_bytes& chain_id) {
    remove_stray_temps(core_root, BINDING_NAME);
    remove_stray_temps(abi_root, BINDING_NAME);
 
-   auto core_b = binding::read(core_root);
-   auto abi_b  = binding::read(abi_root);
-   auto m      = manifest::read(core_root);
-
-   if (core_b.has_value() != abi_b.has_value())
-      throw binding_exception("only one of the core and ABI roots has a binding; they belong to different stores");
-   if (m && !core_b)
-      throw binding_exception("a manifest exists but the storage roots have no binding");
+   auto m    = manifest::read(core_root);
+   auto pair = resolve_binding_pair(binding::read(core_root), binding::read(abi_root), m.has_value());
+   const auto& core_b = pair.core;
 
    if (core_b) {
-      check_binding_pair(*core_b, *abi_b);
       if (core_b->slice_span != BLOCKS_PER_SLICE)
          throw binding_exception("store is bound to " + std::to_string(core_b->slice_span) +
                                  "-block slices; the writer requires " + std::to_string(BLOCKS_PER_SLICE));
       if (chain_id != hash_bytes{} && core_b->chain_known() && core_b->chain_id != chain_id)
          throw binding_exception("store is bound to chain " + hex(core_b->chain_id.data(), 32) +
                                  ", nodeos serves chain " + hex(chain_id.data(), 32));
-      core_bind = *core_b;
-      abi_bind  = *abi_b;
+      core_bind        = *core_b;
+      abi_bind         = *pair.abi;
+      bindings_unsaved = pair.rewrite;
    } else {
       core_bind.role       = binding_role::core;
       core_bind.chain_id   = chain_id;
@@ -95,8 +89,14 @@ void store::load(const hash_bytes& chain_id) {
    if (core_b && chain_id != hash_bytes{} && !core_bind.chain_known()) {
       core_bind.chain_id = chain_id;
       abi_bind.chain_id  = chain_id;
-      chain_id_unsaved   = true;
+      bindings_unsaved   = true;
    }
+}
+
+void store::write_bindings(const char* between) {
+   core_bind.write(core_root);
+   fault_point(between, current.head);
+   abi_bind.write(abi_root);
 }
 
 void store::recover() {
@@ -137,11 +137,11 @@ void store::adopt() {
    if (a.bounds.head > 0)
       m.head_id = a.head_id;
 
-   core_bind.write(core_root);
-   abi_bind.write(abi_root);
+   write_bindings("core_binding_written");
    write_file_atomic_durable(manifest_path(core_root), m.serialize());
-   current       = m;
-   have_manifest = true;
+   current          = m;
+   have_manifest    = true;
+   bindings_unsaved = false;
    report.adopted = true;
    if (m.head > 0)
       fc_ilog(log, "Adopted existing store at block ${b} (store ${u})", ("b", m.head)("u", format_uuid(m.core_uuid)));

@@ -65,6 +65,15 @@ struct binding {
 
 void check_binding_pair(const binding& core, const binding& abi);
 
+struct binding_pair {
+   std::optional<binding> core;
+   std::optional<binding> abi;
+   bool                   rewrite = false;
+};
+
+// Finishes a paired binding write that stopped after its first file; rewrite means a root on disk differs.
+binding_pair resolve_binding_pair(std::optional<binding> core, std::optional<binding> abi, bool have_manifest);
+
 uuid_type   new_uuid();
 std::string format_uuid(const uuid_type& u);
 std::string hex(const uint8_t* data, size_t size);

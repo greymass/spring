@@ -47,6 +47,7 @@ private:
    void load(const hash_bytes& chain_id);
    void adopt();
    void recover();
+   void write_bindings(const char* between);
 
    fc::logger&                  log;
    std::filesystem::path        core_root;
@@ -57,7 +58,7 @@ private:
    binding                      abi_bind;
    manifest                     current;
    bool                         have_manifest    = false;
-   bool                         chain_id_unsaved = false;
+   bool                         bindings_unsaved = false;
    open_report                  report;
 
    std::unique_ptr<slice_writer> core;
