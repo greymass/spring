@@ -35,7 +35,8 @@ uint32_t              slice_max(uint32_t slice_num);
 std::filesystem::path slice_path(const std::filesystem::path& core_root, uint32_t slice_num);
 
 // Mirrors appendlog.TruncateToCommitted in roborovski; the shared fixtures keep the two byte-identical.
-truncate_report truncate_core_to(const std::filesystem::path& core_root, const core_bounds& b);
+truncate_report truncate_core_to(const std::filesystem::path& core_root, const core_bounds& b,
+                                 const hash_bytes* head_id = nullptr);
 
 // Mirrors abicache.TruncateTo; returns whether anything was cut.
 bool truncate_abi_to(const std::filesystem::path& abi_root, uint64_t data_end, uint32_t index_len);

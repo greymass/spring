@@ -337,7 +337,7 @@ BOOST_AUTO_TEST_CASE(shared_crashed_store_fixtures) {
          }
       }
    }
-   BOOST_TEST(cases == 6u);
+   BOOST_TEST(cases == 12u);
 }
 
 BOOST_AUTO_TEST_CASE(fault_specs_parse) {

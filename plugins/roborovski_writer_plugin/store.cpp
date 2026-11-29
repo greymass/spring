@@ -25,6 +25,11 @@ store::store(const std::filesystem::path& core_dir, const std::filesystem::path&
       recover();
    else
       adopt();
+   if (chain_id_unsaved) {
+      core_bind.write(core_root);
+      abi_bind.write(abi_root);
+      fc_ilog(log, "Recorded chain ID ${c} in the store binding", ("c", hex(core_bind.chain_id.data(), 32)));
+   }
    pending_floor = current.abi_floor;
 
    core = std::make_unique<slice_writer>(core_root, log);
@@ -90,14 +95,13 @@ void store::load(const hash_bytes& chain_id) {
    if (core_b && chain_id != hash_bytes{} && !core_bind.chain_known()) {
       core_bind.chain_id = chain_id;
       abi_bind.chain_id  = chain_id;
-      core_bind.write(core_root);
-      abi_bind.write(abi_root);
-      fc_ilog(log, "Recorded chain ID ${c} in the store binding", ("c", hex(chain_id.data(), 32)));
+      chain_id_unsaved   = true;
    }
 }
 
 void store::recover() {
-   report.core = truncate_core_to(core_root, {current.head, current.slice_data_end, current.slice_index_len});
+   report.core =
+       truncate_core_to(core_root, {current.head, current.slice_data_end, current.slice_index_len}, &current.head_id);
    if (report.core.changed())
       fc_ilog(log, "Recovered core storage to committed block ${b}: removed ${s} uncommitted slices, ${d} data bytes, "
                    "${i} index entries",
@@ -110,8 +114,15 @@ void store::recover() {
 
 void store::adopt() {
    const auto a = find_adoption_boundary(core_root);
-   truncate_core_to(core_root, a.bounds);
+   if (a.bounds.head > 0) {
+      for (const auto* name : {"abis.index", "abis.dat"})
+         if (!std::filesystem::exists(abi_root / name))
+            throw data_corruption_exception("core storage holds history through block " +
+                                            std::to_string(a.bounds.head) + " but " + (abi_root / name).string() +
+                                            " is missing; restore the ABI cache that belongs to this store");
+   }
    const auto [abi_end, abi_len] = abi_committed_bounds(abi_root, a.bounds.head);
+   truncate_core_to(core_root, a.bounds, &a.head_id);
    truncate_abi_to(abi_root, abi_end, abi_len);
 
    manifest m;

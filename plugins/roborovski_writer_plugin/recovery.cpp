@@ -127,10 +127,68 @@ std::vector<char> read_record(const std::filesystem::path& data_path, uint64_t o
    return payload;
 }
 
-void check_committed_slice(const std::filesystem::path& dir, const core_bounds& b) {
+void check_slice_header(const std::filesystem::path& data_path, uint32_t slice_num) {
+   std::vector<char> header(SLICE_HEADER_SIZE);
+   {
+      std::ifstream f(data_path, std::ios::binary);
+      if (!f.read(header.data(), header.size()))
+         throw layout_exception(data_path.string() + " has no header");
+   }
+   if (!std::equal(std::begin(SLICE_MAGIC), std::end(SLICE_MAGIC), header.begin()) ||
+       static_cast<uint8_t>(header[7]) != SLICE_VERSION)
+      throw layout_exception(data_path.string() + " does not start with an HWSLICE version 1 header");
+   if (get_le(header.data() + 8, 4) != BLOCKS_PER_SLICE || get_le(header.data() + 12, 4) != slice_start(slice_num) ||
+       get_le(header.data() + 16, 4) != slice_max(slice_num))
+      throw layout_exception(data_path.string() + " header records " + std::to_string(get_le(header.data() + 8, 4)) +
+                             "-block slice " + std::to_string(get_le(header.data() + 12, 4)) + "-" +
+                             std::to_string(get_le(header.data() + 16, 4)) + "; the writer requires " +
+                             std::to_string(BLOCKS_PER_SLICE) + "-block slice " +
+                             std::to_string(slice_start(slice_num)) + "-" + std::to_string(slice_max(slice_num)));
+}
+
+struct record_head {
+   uint32_t   block_num = 0;
+   hash_bytes id{};
+};
+
+record_head record_head_of(const std::vector<char>& compressed) {
+   char out_buf[40];
+   if (compressed.size() < 2 || get_le(compressed.data(), 2) != 0xb528) {
+      if (compressed.size() < sizeof(out_buf))
+         throw data_corruption_exception("block record is shorter than its header");
+      std::memcpy(out_buf, compressed.data(), sizeof(out_buf));
+   } else {
+      ZSTD_DStream* ds = ZSTD_createDStream();
+      if (!ds)
+         throw compression_exception("failed to create a zstd decompression context");
+      ZSTD_initDStream(ds);
+      ZSTD_inBuffer  in{compressed.data(), compressed.size(), 0};
+      ZSTD_outBuffer out{out_buf, sizeof(out_buf), 0};
+      while (out.pos < out.size && in.pos < in.size) {
+         size_t rc = ZSTD_decompressStream(ds, &out, &in);
+         if (ZSTD_isError(rc)) {
+            ZSTD_freeDStream(ds);
+            throw compression_exception(std::string("zstd decompression failed: ") + ZSTD_getErrorName(rc));
+         }
+         if (rc == 0)
+            break;
+      }
+      ZSTD_freeDStream(ds);
+      if (out.pos < out.size)
+         throw data_corruption_exception("block record is shorter than its header");
+   }
+   record_head h;
+   h.block_num = static_cast<uint32_t>(get_le(out_buf, 4));
+   std::memcpy(h.id.data(), out_buf + 8, 32);
+   return h;
+}
+
+void check_committed_slice(const std::filesystem::path& dir, uint32_t slice_num, const core_bounds& b,
+                           const hash_bytes* head_id) {
    const auto head = std::to_string(b.head);
    if (b.slice_index_len == 0)
       throw data_corruption_exception("committed head block " + head + ": manifest names an empty index");
+   check_slice_header(dir / "data.log", slice_num);
    auto entry = read_index_entry(dir / "blocks.index", b.slice_index_len - 1);
    if (!entry)
       throw data_corruption_exception("committed head block " + head + ": index entry " +
@@ -147,6 +205,19 @@ void check_committed_slice(const std::filesystem::path& dir, const core_bounds& 
       throw data_corruption_exception("committed head block " + head + ": data.log holds " +
                                       std::to_string(file_size_or_zero(dir / "data.log")) +
                                       " bytes, manifest commits " + std::to_string(b.slice_data_end));
+   record_head rec;
+   try {
+      rec = record_head_of(read_record(dir / "data.log", entry->offset));
+   } catch (const std::exception& e) {
+      throw data_corruption_exception("committed head block " + head + " in " + dir.string() + " fails its check (" +
+                                      e.what() + ")");
+   }
+   if (rec.block_num != b.head)
+      throw data_corruption_exception("committed head block " + head + ": the record in " + dir.string() +
+                                      " holds block " + std::to_string(rec.block_num));
+   if (head_id && rec.id != *head_id)
+      throw data_corruption_exception("committed head block " + head + " in " + dir.string() + " is " +
+                                      hex(rec.id.data(), 32) + ", manifest commits " + hex(head_id->data(), 32));
 }
 
 void rewrite_slice_infos(const std::filesystem::path& base, uint32_t head, uint32_t head_slice,
@@ -214,7 +285,7 @@ std::filesystem::path slice_path(const std::filesystem::path& core_root, uint32_
    return core_root / slice_dir_name(slice_num);
 }
 
-truncate_report truncate_core_to(const std::filesystem::path& base, const core_bounds& b) {
+truncate_report truncate_core_to(const std::filesystem::path& base, const core_bounds& b, const hash_bytes* head_id) {
    truncate_report report;
    const auto      dirs       = list_slice_dirs(base);
    const uint32_t  head_slice = slice_of(b.head);
@@ -228,7 +299,7 @@ truncate_report truncate_core_to(const std::filesystem::path& base, const core_b
       if (!head)
          throw data_corruption_exception("committed head block " + std::to_string(b.head) + ": slice " +
                                          std::to_string(head_slice) + " is missing");
-      check_committed_slice(head->path, b);
+      check_committed_slice(head->path, head_slice, b, head_id);
    }
 
    for (const auto& d : dirs) {
@@ -336,36 +407,7 @@ std::pair<uint64_t, uint32_t> abi_committed_bounds(const std::filesystem::path& 
    return {end, static_cast<uint32_t>(keep)};
 }
 
-hash_bytes block_id_from_record(const std::vector<char>& compressed) {
-   hash_bytes id;
-   if (compressed.size() < 2 || get_le(compressed.data(), 2) != 0xb528) {
-      if (compressed.size() < 40)
-         throw data_corruption_exception("block record is shorter than its header");
-      std::memcpy(id.data(), compressed.data() + 8, 32);
-      return id;
-   }
-   ZSTD_DStream* ds = ZSTD_createDStream();
-   if (!ds)
-      throw compression_exception("failed to create a zstd decompression context");
-   ZSTD_initDStream(ds);
-   char           out_buf[40];
-   ZSTD_inBuffer  in{compressed.data(), compressed.size(), 0};
-   ZSTD_outBuffer out{out_buf, sizeof(out_buf), 0};
-   while (out.pos < out.size && in.pos < in.size) {
-      size_t rc = ZSTD_decompressStream(ds, &out, &in);
-      if (ZSTD_isError(rc)) {
-         ZSTD_freeDStream(ds);
-         throw compression_exception(std::string("zstd decompression failed: ") + ZSTD_getErrorName(rc));
-      }
-      if (rc == 0)
-         break;
-   }
-   ZSTD_freeDStream(ds);
-   if (out.pos < out.size)
-      throw data_corruption_exception("block record is shorter than its header");
-   std::memcpy(id.data(), out_buf + 8, 32);
-   return id;
-}
+hash_bytes block_id_from_record(const std::vector<char>& compressed) { return record_head_of(compressed).id; }
 
 hash_bytes read_stored_block_id(const std::filesystem::path& core_root, uint32_t block_num) {
    const auto dir     = slice_path(core_root, slice_of(block_num));
@@ -394,9 +436,24 @@ adoption find_adoption_boundary(const std::filesystem::path& base) {
    }
    const auto dirs = list_slice_dirs(base);
    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
-      auto entries = load_index(it->path / "blocks.index");
-      if (!entries || entries->empty())
+      const auto index_path = it->path / "blocks.index";
+      const auto data_path  = it->path / "data.log";
+      auto       entries    = file_size_or_zero(index_path) == 0
+                                 ? std::optional<std::vector<blocks_index_entry>>(std::in_place)
+                                 : load_index(index_path);
+      if (!entries)
+         throw data_corruption_exception(index_path.string() + " holds " +
+                                         std::to_string(file_size_or_zero(index_path)) +
+                                         " bytes, short of the entries its count names; repair or remove slice " +
+                                         it->path.filename().string() + " before adopting the store");
+      if (entries->empty()) {
+         if (file_size_or_zero(data_path) > SLICE_HEADER_SIZE)
+            throw data_corruption_exception(data_path.string() + " holds " +
+                                            std::to_string(file_size_or_zero(data_path)) +
+                                            " bytes but its blocks.index lists no blocks; repair or remove slice " +
+                                            it->path.filename().string() + " before adopting the store");
          continue;
+      }
       for (size_t j = 1; j < entries->size(); ++j) {
          if ((*entries)[j].block_num != (*entries)[j - 1].block_num + 1)
             throw data_corruption_exception("slice " + it->path.filename().string() + " index jumps from block " +

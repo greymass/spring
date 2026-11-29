@@ -56,7 +56,8 @@ private:
    binding                      core_bind;
    binding                      abi_bind;
    manifest                     current;
-   bool                         have_manifest = false;
+   bool                         have_manifest    = false;
+   bool                         chain_id_unsaved = false;
    open_report                  report;
 
    std::unique_ptr<slice_writer> core;
