@@ -9,7 +9,7 @@ import time
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
 from roborovski_writer_store import (IDOracle, checkContiguous, checkKept, committedView, crc32c, headSlice, latestStderr,
-                                     launchExpectingExit, markDead, readManifest, requireCoreverify, rewriteBlockID,
+                                     launchExpectingExit, markDead, readManifest, requireCoreverify, rewriteHeadID,
                                      verifyStore, waitForExit)
 
 # One scenario per row of the writer's restart and recovery table; the removed-suffix row is in the rotation test.
@@ -281,10 +281,9 @@ try:
     what = "committed history has a conflicting identity"
     stop(writer)
     before = committedView(store)
-    num = before[0]["head"] - 10
     sliceDir, _ = headSlice(store)
     saved = {p: open(p, "rb").read() for p in controlPaths + [os.path.join(sliceDir, n) for n in ("data.log", "blocks.index")]}
-    rewriteBlockID(store, num)
+    num, _ = rewriteHeadID(store)
     refuses(writer, store, {}, [(REPLAY, None)], "in committed history; stop and repair core storage", what, False)
     for path, data in saved.items():
         with open(path, "wb") as f:

@@ -8,7 +8,7 @@ import time
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
 from roborovski_writer_store import (ABI_RECORD_HEADER, IDOracle, checkContiguous, checkCoreverify, committedView,
-                                     headSlice, indexEntry, markDead, readManifest, requireCoreverify, rewriteBlockID,
+                                     headSlice, indexEntry, markDead, readManifest, requireCoreverify, rewriteHeadID,
                                      verifyStore)
 
 # Damages copies of a verified store one way each; the gates' pass check must fail on every copy.
@@ -111,8 +111,7 @@ try:
     what = "incorrect block ID at a stored height"
     copy = os.path.join(work, "block-id")
     shutil.copytree(store, copy)
-    num = m["head"] - 10
-    forged = rewriteBlockID(copy, num)
+    num, forged = rewriteHeadID(copy)
     checkCoreverify(copy, f"{what}, coreverify alone")
     ids = IDOracle()
     ids.record(copy, what)

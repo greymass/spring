@@ -319,10 +319,12 @@ def indexEntry(sliceDir, num):
     raise AssertionError(f"block {num} is not in {sliceDir}")
 
 
-def rewriteBlockID(store, num):
-    """Stores block num again with one byte of its ID changed, as a valid record the manifest commits."""
+def rewriteHeadID(store):
+    """Rewrites the committed head block in place with one byte of its ID changed, and commits that ID in the manifest."""
     sliceDir, m = headSlice(store)
+    num = m["head"]
     i, (_, offset, size, globMin, globMax) = indexEntry(sliceDir, num)
+    assert offset + RECORD_OVERHEAD + size == m["sliceDataEnd"], f"block {num} is not the last committed record"
     dataPath = os.path.join(sliceDir, "data.log")
     with open(dataPath, "rb") as f:
         f.seek(offset + 4)
@@ -337,18 +339,19 @@ def rewriteBlockID(store, num):
         frame = subprocess.run(["zstd", "-cq"], input=frame, capture_output=True, check=True).stdout
     record = struct.pack("<I", len(frame)) + frame + struct.pack("<I", zlib.crc32(frame))
     with open(dataPath, "r+b") as f:
-        f.truncate(m["sliceDataEnd"])
-        f.seek(m["sliceDataEnd"])
+        f.truncate(offset)
+        f.seek(offset)
         f.write(record)
     with open(os.path.join(sliceDir, "blocks.index"), "r+b") as f:
         f.seek(4 + i * INDEX_ENTRY.size)
-        f.write(INDEX_ENTRY.pack(num, m["sliceDataEnd"], len(frame), globMin, globMax))
+        f.write(INDEX_ENTRY.pack(num, offset, len(frame), globMin, globMax))
     for name in ("manifest", "published"):
         path = os.path.join(store, "control", name)
         with open(path, "rb") as f:
             raw = bytearray(f.read())
-        struct.pack_into("<Q", raw, 96, m["sliceDataEnd"] + len(record))
+        raw[64:96] = forged[8:40]
+        struct.pack_into("<Q", raw, 96, offset + len(record))
         struct.pack_into("<I", raw, 124, crc32c(bytes(raw[:124])))
         with open(path, "wb") as f:
             f.write(raw)
-    return bytes(forged[8:40]).hex()
+    return num, bytes(forged[8:40]).hex()
