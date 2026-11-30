@@ -15,7 +15,7 @@ from TestHarness import Cluster, TestHelper, Utils, WalletMgr
 from roborovski_writer_store import (IDOracle, checkContiguous, checkKept, committedView, latestStderr, launchExpectingExit,
                                      markDead, readManifest, requireCoreverify, verifyStore)
 
-# Hands one store from trace ingestion to the writer plugin and back, with failures after a passing preflight.
+# Hands one store from trace_api mode to plugin mode and back, with failures after a passing preflight.
 
 Print = Utils.Print
 
@@ -171,10 +171,10 @@ try:
     chainID = prodNode.getInfo()["chain_id"]
     releaseNodeos = Utils.EosServerPath
 
-    Print("Trace ingestion: coreindex writes the store from the trace files")
+    Print("trace_api mode: coreindex writes the store from the trace files")
     os.makedirs(core)
     writer, writerLog = start("coreindex-trace", coreindexArgs(os.path.join(dataDir, "traces")))
-    waitFor(lambda: readManifest(core)["head"] >= 40, 180, "trace ingestion to commit block 40")
+    waitFor(lambda: readManifest(core)["head"] >= 40, 180, "coreindex to commit block 40 from the trace files")
     consumer, _ = start("actionindex", [actionindex, "--history-source", core, "--abi-source", abis,
                                         "--index-storage", os.path.join(dataDir, "actionindex.db"),
                                         "--http-listen", "none", "--http-socket", "none",
@@ -182,11 +182,11 @@ try:
                                         "--pebble-cache-size-mb", "64", "--block-cache-size-mb", "64"])
     waitFor(lambda: gauge(9412, "actionindex_indexed_head_block") >= 30, 180, "actionindex to index block 30")
 
-    what = "handoff to direct ingestion"
+    what = "handoff to plugin mode"
     snapshot, snapHead = takeSnapshot(node)
-    waitFor(lambda: readManifest(core)["head"] >= snapHead + 20, 180, f"trace ingestion to pass block {snapHead + 20}")
+    waitFor(lambda: readManifest(core)["head"] >= snapHead + 20, 180, f"coreindex to pass block {snapHead + 20} from the trace files")
     info = snapshotInfo(snapshot)
-    code, report = preflight("direct", ["--snapshot-info", info])
+    code, report = preflight("plugin", ["--snapshot-info", info])
     assert code == 0, f"{what}: preflight exit {code}:\n{report}"
     Print(f"{what}: preflight passed for the snapshot at block {snapHead}")
 
@@ -234,24 +234,24 @@ try:
     node.removeDataDir()
     assert node.relaunch(chainArg=f"--snapshot {snapshot}", timeout=180), f"{what}: the writer did not start"
     node.cmd = dropFlag(node.cmd, "--snapshot")
-    follower, _ = start("coreindex-follower", [coreindex, "--read-only", "--index-storage", core, "--abi-source", abis,
+    follower, _ = start("coreindex-read-only", [coreindex, "--read-only", "--index-storage", core, "--abi-source", abis,
                                                "--chain-id", chainID, "--trace-dir", os.path.join(dataDir, "traces"),
                                                "--http-listen", "127.0.0.1:9400",
                                                "--http-socket", "none", "--stream-enabled=false",
                                                "--metrics-listen", "127.0.0.1:9402"])
     target = handoffHead + 30
-    waitFor(lambda: readManifest(core)["head"] >= target, 300, f"direct ingestion to commit block {target}")
-    waitFor(lambda: gauge(9402, "coreindex_served_head_block") >= target, 60, "the follower to serve the new head")
+    waitFor(lambda: readManifest(core)["head"] >= target, 300, f"the plugin to commit block {target}")
+    waitFor(lambda: gauge(9402, "coreindex_served_head_block") >= target, 60, "coreindex with --read-only to serve the new head")
     waitFor(lambda: gauge(9412, "actionindex_indexed_head_block") >= target, 120, "actionindex to continue")
     m = keptSince(before, what)
     assert m["epoch"] == before[0]["epoch"], f"{what}: the epoch changed"
     verifyStore(core, what, oracle, ref)
     Print(f"{what}: blocks through {handoffHead} kept; the plugin appended from {handoffHead + 1}, "
-          f"the follower serves {target} and actionindex continued without a reindex")
+          f"coreindex with --read-only serves {target} and actionindex continued without a reindex")
 
-    what = "handoff back to trace ingestion"
+    what = "handoff back to trace_api mode"
     backSnapshot, backHead = takeSnapshot(node)
-    waitFor(lambda: readManifest(core)["head"] >= backHead + 20, 180, f"direct ingestion to pass block {backHead + 20}")
+    waitFor(lambda: readManifest(core)["head"] >= backHead + 20, 180, f"the plugin to pass block {backHead + 20}")
     node.kill(signal.SIGTERM)
     markDead(node)
     before = history()
@@ -270,7 +270,7 @@ try:
     node.cmd = dropFlag(node.cmd, "--snapshot")
     waitFor(lambda: node.getIrreversibleBlockNum() > handoffHead + 10, 180, "the trace node to pass the store head")
 
-    code, report = preflight("trace", ["--trace-dir", traceDir])
+    code, report = preflight("trace_api", ["--trace-dir", traceDir])
     assert code == 0, f"{what}: preflight exit {code}:\n{report}"
     Print(f"{what}: preflight passed with traces for block {handoffHead + 1}")
 
@@ -298,12 +298,12 @@ try:
 
     writer, writerLog = start("coreindex-trace", coreindexArgs(traceDir))
     target = handoffHead + 30
-    waitFor(lambda: readManifest(core)["head"] >= target, 300, f"trace ingestion to commit block {target}")
+    waitFor(lambda: readManifest(core)["head"] >= target, 300, f"coreindex to commit block {target} from the trace files")
     waitFor(lambda: gauge(9412, "actionindex_indexed_head_block") >= target, 120, "actionindex to continue")
     m = keptSince(before, what)
     assert m["epoch"] == before[0]["epoch"], f"{what}: the epoch changed"
     verifyStore(core, what, oracle, before)
-    Print(f"{what}: blocks through {handoffHead} kept; trace ingestion appended from {handoffHead + 1} "
+    Print(f"{what}: blocks through {handoffHead} kept; coreindex appended from {handoffHead + 1} "
           f"and actionindex continued without a reindex")
 
     stopProc(writer)

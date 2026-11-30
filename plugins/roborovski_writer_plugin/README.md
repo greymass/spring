@@ -1,10 +1,10 @@
 # roborovski_writer_plugin
 
-Operators who run Roborovski add `eosio::roborovski_writer_plugin` to a history node so nodeos writes Roborovski core storage and the ABI cache itself. This is direct ingestion. The other method, trace ingestion, has nodeos write trace files and coreindex convert them into the same storage. With the plugin, coreindex runs in follower mode (`--read-only`) and serves what nodeos commits, and actionindex, txindex and other consumers read the storage as before.
+Operators who run Roborovski add `eosio::roborovski_writer_plugin` to a history node so nodeos writes Roborovski core storage and the ABI cache itself. This is plugin mode. The other mode, trace_api mode, has nodeos write trace files and coreindex convert them into the same storage. With the plugin, coreindex runs with `--read-only` and serves what nodeos commits, and actionindex, txindex and other consumers read the storage as before.
 
 The plugin buffers each accepted block on disk, writes it to core storage once nodeos makes it irreversible, and publishes it to readers only after it is durable. A restart, a crash or a power loss never changes history a reader has seen.
 
-The Roborovski operator documentation (`docs/direct-ingestion` in `greymass/roborovski`) covers coreindex follower mode, moving an existing store between the two ingestion methods, repair, and the production rollout.
+The Roborovski operator documentation (`docs/direct-ingestion` in `greymass/roborovski`) covers running coreindex with `--read-only`, moving an existing store between the two modes, repair, and the production rollout.
 
 ## Supported platform
 
@@ -93,7 +93,7 @@ A new store needs no preparation beyond an empty or missing core storage directo
 - **From a snapshot.** Start nodeos with `--snapshot`. On the first block, the plugin records every contract ABI in the snapshot into the ABI cache, valid from the snapshot's block, and core storage starts at the next block. Keep the snapshot: it is the only source for repairing history back to that height.
 - **From genesis.** Start nodeos with the chain's `genesis.json` and a blocks log or peers. Core storage starts at block 2.
 
-On an existing store the plugin needs no special option: it reads its committed position from the store, discards what was written but not committed, and continues. Moving an existing store from trace ingestion to the plugin is a cutover, described in the Roborovski documentation.
+On an existing store the plugin needs no special option: it reads its committed position from the store, discards what was written but not committed, and continues. Moving an existing store from trace_api mode to the plugin is a cutover, described in the Roborovski documentation.
 
 ## Run and watch
 
@@ -139,11 +139,11 @@ When nodeos cannot start at all, `coreindex --recover` completes the same recove
 
 ## Files the plugin writes
 
-Core storage and the ABI cache have the layout coreindex writes in trace ingestion, so readers need no change of format. The plugin adds two control files that every writer shares:
+Core storage and the ABI cache have the layout coreindex writes in trace_api mode, so readers need no change of format. The plugin adds two control files that every writer shares:
 
 - `control/manifest`, replaced atomically on each commit, records the committed head and what a writer resumes from.
 - `control/published`, a copy of the manifest written after the commit is durable, is the only file readers use to decide what they may serve.
 
-The format is specified in `libraries/coremanifest/FORMAT.md` in `greymass/roborovski`. Each writer holds a lock on the core storage and ABI directories, so a second nodeos, or a coreindex writing trace ingestion, refuses to start on the same store.
+The format is specified in `libraries/coremanifest/FORMAT.md` in `greymass/roborovski`. Each writer holds a lock on the core storage and ABI directories, so a second nodeos, or a coreindex writing in trace_api mode, refuses to start on the same store.
 
 The plugin reads the environment variable `ROBOROVSKI_WRITER_FAULT` for the release's fault tests. Leave it unset in operation.
