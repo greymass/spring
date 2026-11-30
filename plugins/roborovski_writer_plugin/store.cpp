@@ -9,8 +9,8 @@ namespace eosio::roborovski_writer {
 store::store(const std::filesystem::path& core_dir, const std::filesystem::path& abi_dir, const hash_bytes& chain_id,
              fc::logger& l)
    : log(l) {
-   std::filesystem::create_directories(core_dir);
-   std::filesystem::create_directories(abi_dir);
+   create_directories_durable(core_dir);
+   create_directories_durable(abi_dir);
    core_root = std::filesystem::canonical(core_dir);
    abi_root  = std::filesystem::canonical(abi_dir);
    if (core_root == abi_root)

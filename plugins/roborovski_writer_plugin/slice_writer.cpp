@@ -111,7 +111,7 @@ slice_writer::slice_writer(const std::filesystem::path& dir, fc::logger& l)
    if (!zstd_ctx)
       throw compression_exception("failed to create a zstd compression context");
 
-   std::filesystem::create_directories(base_dir);
+   create_directories_durable(base_dir);
    validate_layout();
    load_active_slice();
 }

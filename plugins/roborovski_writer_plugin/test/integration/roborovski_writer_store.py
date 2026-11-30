@@ -62,11 +62,19 @@ def committedView(store, abiRoot=None):
             assert num not in blocks, f"block {num} stored twice"
             blocks[num] = hashlib.sha256(data[offset:end]).hexdigest()
     abiRoot = abiRoot or os.path.join(store, "abis")
-    with open(os.path.join(abiRoot, "abis.dat"), "rb") as f:
-        abiData = f.read()[:m["abiDataEnd"]]
-    with open(os.path.join(abiRoot, "abis.index"), "rb") as f:
-        abiIndex = f.read()[:m["abiIndexLen"] * 20]
+    abiData = readCommittedPrefix(os.path.join(abiRoot, "abis.dat"), m["abiDataEnd"])
+    abiIndex = readCommittedPrefix(os.path.join(abiRoot, "abis.index"), m["abiIndexLen"] * 20)
     return m, blocks, hashlib.sha256(abiData).hexdigest(), abiIndex
+
+
+def readCommittedPrefix(path, size):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        data = b""
+    assert len(data) >= size, f"{path} holds {len(data)} bytes, but the manifest commits {size}"
+    return data[:size]
 
 
 def checkContiguous(m, blocks, stage):

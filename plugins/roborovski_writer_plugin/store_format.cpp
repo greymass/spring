@@ -291,6 +291,18 @@ void sync_dir(const std::filesystem::path& dir) {
       throw io_exception("cannot sync directory " + dir.string() + ": " + errno_text());
 }
 
+void create_directories_durable(const std::filesystem::path& dir) {
+   auto target = std::filesystem::absolute(dir).lexically_normal();
+   if (target.filename().empty())
+      target = target.parent_path();
+   std::vector<std::filesystem::path> missing;
+   for (auto p = target; !std::filesystem::exists(p); p = p.parent_path())
+      missing.push_back(p);
+   std::filesystem::create_directories(target);
+   for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+      sync_dir(it->parent_path());
+}
+
 void truncate_and_sync(const std::filesystem::path& path, uint64_t size) {
    int fd = open_or_throw(path, O_RDWR);
    int rc = ::ftruncate(fd, static_cast<off_t>(size));
@@ -315,10 +327,7 @@ void write_at(const std::filesystem::path& path, uint64_t offset, const void* da
 void write_file_atomic_durable(const std::filesystem::path& path, const std::vector<char>& data,
                                const atomic_write_steps& steps) {
    const auto dir = path.parent_path();
-   if (!std::filesystem::exists(dir)) {
-      std::filesystem::create_directories(dir);
-      sync_dir(dir.parent_path());
-   }
+   create_directories_durable(dir);
    auto tmp = dir / ("." + path.filename().string() + ".tmp-" + std::to_string(::getpid()));
    int  fd  = open_or_throw(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
    try {
@@ -383,7 +392,7 @@ uint64_t free_bytes(const std::filesystem::path& dir) {
 
 writer_lock::writer_lock(const std::filesystem::path& root)
    : lock_path(root / LOCK_NAME) {
-   std::filesystem::create_directories(root);
+   create_directories_durable(root);
    fd = open_or_throw(lock_path, O_RDWR | O_CREAT, 0644);
 #if defined(__linux__) && defined(F_OFD_SETLK)
    struct flock lk;

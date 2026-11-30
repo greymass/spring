@@ -157,7 +157,7 @@ buffer_log::buffer_log(const std::filesystem::path& d, const uuid_type& uuid, ui
    : dir(d)
    , core_uuid(uuid)
    , epoch(ep) {
-   std::filesystem::create_directories(dir);
+   create_directories_durable(dir);
    std::vector<std::pair<uint32_t, std::filesystem::path>> found;
    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
       const auto name = entry.path().filename().string();
@@ -285,7 +285,7 @@ buffer_log::segment& buffer_log::open_segment(uint32_t slice_num, bool sync) {
       ::close(fd);
       throw;
    }
-   return segments[slice_num] = {fd, h.size()};
+   return segments[slice_num] = {fd, h.size(), sync};
 }
 
 buffer_log::entry_ref buffer_log::append(const prepared_block& block, bool sync) {
@@ -306,8 +306,13 @@ buffer_log::entry_ref buffer_log::append(const prepared_block& block, bool sync)
 
    const auto what = segment_path(dir, slice_num).string();
    pwrite_all(seg.fd, buf.data(), buf.size(), seg.size, what);
-   if (sync)
+   if (sync) {
       sync_fd(seg.fd, what);
+      if (!seg.name_synced) {
+         sync_dir(dir);
+         seg.name_synced = true;
+      }
+   }
 
    entry_ref ref;
    ref.id             = block.id;

@@ -286,6 +286,63 @@ def powerLoss(prodNode, point):
     recovered(prodNode, before, lastSeen, what)
 
 
+def freshStoreToLive(prodNode):
+    """A fresh store replays into live operation, its filesystems lose power, and nodeos restarts ahead of it."""
+    what = "power loss after a fresh store replays into live operation"
+    cleanStop(writer)
+    for d in disks:
+        for name in os.listdir(d.mount):
+            if name != "lost+found":
+                run("rm", "-rf", os.path.join(d.mount, name))
+    os.sync()
+    assert relaunch(writer, REPLAY), f"{what}: the writer did not start"
+    assert "Roborovski writer started live" in latestStderr(writer), f"{what}: the writer did not reach live operation"
+    waitCommitted(prodNode.getIrreversibleBlockNum() + 5, what)
+
+    prodNode.processUrllibRequest("producer", "pause", exitOnError=True)
+    try:
+        settled, last, deadline = 0, None, time.time() + 60
+        while settled < 4:
+            assert time.time() < deadline, f"{what}: the writer did not settle after production paused"
+            now = (writer.getHeadBlockNum(), prodNode.getHeadBlockNum(), readManifest(core.mount)["head"])
+            settled = settled + 1 if now == last and now[0] == now[1] else 0
+            last = now
+            time.sleep(0.5)
+        headAtCut, _, committedAtCut = last
+        assert headAtCut > committedAtCut, f"{what}: nodeos head {headAtCut} is not above committed block {committedAtCut}"
+        lastSeen = servedHead(core.mount)
+        for d in disks:
+            d.suspend()
+        for d in disks:
+            d.load("drop_writes")
+        for d in disks:
+            d.resume()
+        writer.kill(signal.SIGTERM)
+        markDead(writer)
+        for d in disks:
+            d.unmount()
+        for d in disks:
+            d.remount()
+
+        m, blocks, _, _ = committedView(core.mount, abiDisk.mount)
+        checkContiguous(m, blocks, what)
+        assert m["abiIndexLen"] > 0, f"{what}: the surviving manifest commits no ABI entries"
+        assert (m["epoch"], m["head"]) >= lastSeen, \
+            f"{what}: a reader saw block {lastSeen[1]} published, but only block {m['head']} survived on disk"
+        assert headAtCut > m["head"], f"{what}: nodeos head {headAtCut} is not above surviving block {m['head']}"
+        Print(f"{what}: block {m['head']} and {m['abiIndexLen']} ABI entries survived; nodeos stopped at block {headAtCut}")
+
+        assert relaunch(writer), f"{what}: the writer did not restart without replay"
+    finally:
+        prodNode.processUrllibRequest("producer", "resume", exitOnError=True)
+    waitCommitted(headAtCut + 3, what)
+    after, afterBlocks, _, _ = committedView(core.mount, abiDisk.mount)
+    checkContiguous(after, afterBlocks, what)
+    for num, digest in blocks.items():
+        assert afterBlocks.get(num) == digest, f"{what}: committed block {num} changed"
+    Print(f"{what}: blocks {m['head'] + 1}-{headAtCut}, which nodeos did not execute again, came from the buffer")
+
+
 disks = []
 try:
     TestHelper.printSystemInfo("BEGIN")
@@ -327,6 +384,7 @@ try:
             markDead(writer)
             assert relaunch(writer, REPLAY), "the writer did not restart after a failed case"
 
+    case(freshStoreToLive, prodNode)
     for point in ("buffer_synced", "core_synced", "manifest_renamed", "manifest_dir_synced", "published_renamed"):
         case(powerLoss, prodNode, point)
     for disk in disks:

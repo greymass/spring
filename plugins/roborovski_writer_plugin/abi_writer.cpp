@@ -5,7 +5,7 @@ namespace eosio::roborovski_writer {
 
 abi_writer::abi_writer(const std::filesystem::path& d)
    : dir(d) {
-   std::filesystem::create_directories(dir);
+   create_directories_durable(dir);
 
    const auto data_path  = dir / "abis.dat";
    const auto index_path = dir / "abis.index";

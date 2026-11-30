@@ -182,4 +182,27 @@ BOOST_AUTO_TEST_CASE(discard_removes_whole_committed_segments) {
    check_same(log.read(10002, *ref), make_block(10002));
 }
 
+BOOST_AUTO_TEST_CASE(live_appends_continue_a_segment_opened_during_replay) {
+   fc::temp_directory tmp;
+   const fs::path     dir = tmp.path() / "buffer";
+   {
+      buffer_log log(dir, uuid_of(7), 1);
+      for (uint32_t n = 100; n <= 102; ++n)
+         log.append(make_block(n), false);
+   }
+   {
+      buffer_log log(dir, uuid_of(7), 1);
+      log.append(make_block(103), false);
+      log.append(make_block(104), true);
+      log.append(make_block(105), true);
+   }
+   buffer_log log(dir, uuid_of(7), 1);
+   BOOST_TEST(log.scan_report().entries == 6u);
+   for (uint32_t n = 100; n <= 105; ++n) {
+      auto ref = log.find(n, make_id(n, 1));
+      BOOST_REQUIRE(ref);
+      check_same(log.read(n, *ref), make_block(n));
+   }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

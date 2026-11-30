@@ -509,4 +509,14 @@ BOOST_AUTO_TEST_CASE(fault_specs_parse) {
    BOOST_CHECK_THROW(parse_fault_spec("core_synced"), writer_exception);
 }
 
+BOOST_AUTO_TEST_CASE(durable_directory_creation_makes_missing_parents) {
+   fc::temp_directory tmp;
+   const auto         dir = tmp.path() / "a" / "b" / "c";
+   create_directories_durable(dir);
+   BOOST_TEST(fs::is_directory(dir));
+   create_directories_durable(dir / "");
+   std::ofstream(tmp.path() / "file").put('x');
+   BOOST_CHECK_THROW(create_directories_durable(tmp.path() / "file" / "sub"), std::exception);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

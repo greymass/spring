@@ -66,8 +66,9 @@ public:
 
 private:
    struct segment {
-      int      fd   = -1;
-      uint64_t size = 0;
+      int      fd          = -1;
+      uint64_t size        = 0;
+      bool     name_synced = false;
    };
 
    segment& open_segment(uint32_t slice_num, bool sync);

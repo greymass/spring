@@ -86,6 +86,7 @@ std::vector<char> read_file(const std::filesystem::path& path);
 uint64_t          file_size_or_zero(const std::filesystem::path& path);
 void              sync_file(const std::filesystem::path& path);
 void              sync_dir(const std::filesystem::path& dir);
+void              create_directories_durable(const std::filesystem::path& dir);
 void              sync_fd(int fd, const std::string& what);
 void              truncate_and_sync(const std::filesystem::path& path, uint64_t size);
 void              write_at(const std::filesystem::path& path, uint64_t offset, const void* data, size_t size, bool sync);
