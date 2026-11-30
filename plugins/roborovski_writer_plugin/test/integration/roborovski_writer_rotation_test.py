@@ -10,7 +10,8 @@ import sys
 import time
 
 from TestHarness import Utils
-from roborovski_writer_store import HeadWatcher, checkContiguous, committedBlockIDs, committedView, readManifest, servedHead
+from roborovski_writer_store import (HeadWatcher, IDOracle, checkContiguous, checkKept, committedBlockIDs, committedView,
+                                     readManifest, requireCoreverify, servedHead, verifyStore, viewThrough)
 
 # Kills the writer at the persistence points a replay past the first slice reaches, then removes and rebuilds a slice.
 
@@ -32,6 +33,8 @@ coreindex = os.environ.get(COREINDEX_ENV)
 if not fixture or not coreindex:
     Print(f"SKIPPED: set {FIXTURE_ENV} to the output of roborovski_writer_chain_fixture.py and {COREINDEX_ENV} to a coreindex binary")
     sys.exit(77)
+requireCoreverify()
+oracle = IDOracle()
 with open(os.path.join(fixture, "fixture.json")) as f:
     fixtureLib = json.load(f)["lib"]
 target = fixtureLib - 10
@@ -95,7 +98,14 @@ def crashAt(point, fromBlock):
     return view
 
 
-def recover(point, before, upTo):
+def reference(what):
+    view = committedView(store)
+    checkContiguous(view[0], view[1], f"{what} reference")
+    verifyStore(store, f"{what} reference", oracle)
+    return view
+
+
+def recover(point, before, upTo, ref=None):
     watcher = HeadWatcher(store, servedHead(store)) if before else None
     if watcher:
         watcher.start()
@@ -114,11 +124,24 @@ def recover(point, before, upTo):
     assert min(after[1]) == 2, f"{point}: history starts at block {min(after[1])}"
     if before:
         assert after[0]["epoch"] == before[0]["epoch"], f"{point}: epoch changed across the crash"
-        for num, digest in before[1].items():
-            assert after[1].get(num) == digest, f"{point}: committed block {num} changed across the crash"
-        assert after[3].startswith(before[3]), f"{point}: committed ABI index entries changed"
+        checkKept(before, after, f"{point} after recovery, against the view the kill left")
+    verifyStore(store, f"{point} after recovery", oracle, ref, after)
     Print(f"Fault {point}: recovered to block {after[0]['head']} with no operator action")
     return after
+
+
+def rebuiltMatches(what, m, retained, full, fullIDs):
+    """The rebuilt store keeps the retained prefix and holds the first replay's IDs and ABI cache above it."""
+    rebuilt = committedView(store)
+    checkContiguous(rebuilt[0], rebuilt[1], what)
+    assert rebuilt[0]["epoch"] == m["epoch"], f"{what}: epoch changed during the rebuild"
+    verifyStore(store, what, oracle, retained, rebuilt)
+    rebuiltIDs = committedBlockIDs(store, list(range(SLICE + 1, full[0]["head"] + 1)))
+    wrong = [n for n in rebuiltIDs if rebuiltIDs[n] != fullIDs[n]]
+    assert not wrong and len(rebuiltIDs) == full[0]["head"] - SLICE, f"{what}: rebuilt blocks {wrong[:5]} differ"
+    assert rebuilt[3][:len(full[3])] == full[3], f"{what}: the rebuilt ABI index differs from the first replay's"
+    assert rebuilt[2][:len(full[2])] == full[2], f"{what}: the rebuilt ABI content differs from the first replay's"
+    return rebuilt
 
 
 def sliceDirs():
@@ -135,8 +158,10 @@ try:
     assert before is None, "abi_initialized: a commit preceded ABI initialization on a fresh store"
     recover("abi_initialized", None, 1000)
 
+    ref = reference("slice_rotated")
     before = crashAt("slice_rotated", SLICE + 1)
-    full = recover("slice_rotated", before, target)
+    checkKept(ref, before, "slice_rotated after the kill")
+    full = recover("slice_rotated", before, target, ref)
     dirs = sliceDirs()
     assert dirs == ["history_0000000001-0000010000", "history_0000010001-0000020000"], f"slice directories {dirs}"
     with open(os.path.join(store, "slices.json")) as f:
@@ -144,12 +169,17 @@ try:
     assert slices[0]["finalized"] and not slices[1]["finalized"], f"slices.json {slices}"
     fullIDs = committedBlockIDs(store, sorted(full[1]))
 
-    Print("segment_reclaimed: replay into an empty store")
+    Print("segment_reclaimed: replay into an empty store, stopping cleanly at block 5000 for the reference")
     shutil.rmtree(store)
+    proc, _ = startNode()
+    waitHead(proc, 5000, "segment_reclaimed reference")
+    stopNode(proc)
+    ref = reference("segment_reclaimed")
     before = crashAt("segment_reclaimed", SLICE)
     assert before[0]["head"] >= SLICE, f"segment_reclaimed: killed at committed block {before[0]['head']}"
+    checkKept(ref, before, "segment_reclaimed after the kill")
     nums = sorted(full[1])
-    after = recover("segment_reclaimed", before, full[0]["head"])
+    after = recover("segment_reclaimed", before, full[0]["head"], ref)
     afterIDs = committedBlockIDs(store, nums)
     wrong = [n for n in nums if afterIDs.get(n) != fullIDs[n]]
     assert not wrong, f"segment_reclaimed: blocks {wrong[:5]} carry different IDs from the first replay"
@@ -166,8 +196,9 @@ try:
     assert m["epoch"] == full[0]["epoch"] + 1, f"{what}: epoch {m['epoch']}, expected {full[0]['epoch'] + 1}"
     assert sliceDirs() == ["history_0000000001-0000010000"], f"{what}: slice directories {sliceDirs()}"
     kept = committedView(store)
-    for num, digest in kept[1].items():
-        assert full[1].get(num) == digest, f"{what}: retained block {num} changed"
+    retained = viewThrough(full, SLICE)
+    checkKept(retained, kept, f"{what}, the retained prefix")
+    assert kept[1:] == retained[1:], f"{what}: the reset left more than blocks 2-{SLICE} and their ABIs committed"
 
     assert servedHead(store) == (m["epoch"], m["head"]), f"{what}: control/published {servedHead(store)} after the reset"
     watcher = HeadWatcher(store, servedHead(store))
@@ -180,16 +211,43 @@ try:
         watcher.join()
     stopNode(proc)
     assert watcher.regressed is None, f"{what}: a reader saw the head move from {watcher.regressed[0]} to {watcher.regressed[1]}"
-    rebuilt = committedView(store)
-    checkContiguous(rebuilt[0], rebuilt[1], what)
-    assert rebuilt[0]["epoch"] == m["epoch"], f"{what}: epoch changed during the rebuild"
-    for num in range(2, SLICE + 1):
-        assert rebuilt[1].get(num) == full[1][num], f"{what}: retained block {num} changed during the rebuild"
-    rebuiltIDs = committedBlockIDs(store, list(range(SLICE + 1, full[0]["head"] + 1)))
-    wrong = [n for n in rebuiltIDs if rebuiltIDs[n] != fullIDs[n]]
-    assert not wrong and len(rebuiltIDs) == full[0]["head"] - SLICE, f"{what}: rebuilt blocks {wrong[:5]} differ"
-    assert rebuilt[3].startswith(kept[3]), f"{what}: retained ABI index entries changed"
+    rebuilt = rebuiltMatches(what, m, retained, full, fullIDs)
     Print(f"{what}: kept blocks 2-{SLICE}, rebuilt {SLICE + 1}-{full[0]['head']} with the same IDs under epoch {m['epoch']}")
+
+    what = "the plugin finishes a reset interrupted after its publication"
+    full = rebuilt
+    Print(f"{what}: coreindex --reset-after-block {SLICE}, killed at reset_published_written")
+    env = dict(os.environ, **{FAULT_ENV: "reset_published_written:kill"})
+    reset = subprocess.run([coreindex, "--index-storage", store, "--abi-source", os.path.join(store, "abis"),
+                            "--reset-after-block", str(SLICE)], capture_output=True, text=True, timeout=300, env=env)
+    assert reset.returncode == -signal.SIGKILL, f"{what}: coreindex exited {reset.returncode}:\n{reset.stdout}{reset.stderr}"
+    assert "reached reset_published_written" in reset.stdout + reset.stderr, f"{what}: coreindex did not reach its fault point"
+    m = readManifest(store)
+    assert (m["epoch"], m["head"]) == (full[0]["epoch"] + 1, SLICE), f"{what}: manifest at epoch {m['epoch']} head {m['head']}"
+    assert servedHead(store) == (m["epoch"], SLICE), f"{what}: control/published {servedHead(store)} after the kill"
+    assert len(sliceDirs()) == 2, f"{what}: the kill came after slices were removed: {sliceDirs()}"
+
+    watcher = HeadWatcher(store, servedHead(store))
+    watcher.start()
+    try:
+        Print(f"{what}: the plugin starts, publishes the reset and dies at recovery_published")
+        proc, log = startNode("recovery_published:kill")
+        code = proc.wait(timeout=900)
+        assert code == -signal.SIGKILL, f"{what}: nodeos exit {code}, expected SIGKILL"
+        assert "ROBOROVSKI_WRITER_FAULT reached recovery_published" in logText(log), f"{what}: the log does not show recovery_published"
+        assert servedHead(store) == (m["epoch"], SLICE), f"{what}: control/published {servedHead(store)} at recovery_published"
+        checkKept(retained, committedView(store), f"{what}, the retained prefix after the kill")
+        proc, _ = startNode()
+        waitHead(proc, full[0]["head"], what)
+    finally:
+        watcher.stop.set()
+        watcher.join()
+    stopNode(proc)
+    assert watcher.regressed is None, f"{what}: a reader saw the head move from {watcher.regressed[0]} to {watcher.regressed[1]}"
+    rebuiltMatches(what, m, retained, full, fullIDs)
+    Print(f"{what}: the restart removed blocks {SLICE + 1}-{full[0]['head']} and rebuilt them with the same IDs and ABIs")
+
+    oracle.check(fixture)
 
     testSuccessful = True
 finally:

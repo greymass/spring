@@ -12,7 +12,8 @@ import time
 import urllib.request
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
-from roborovski_writer_store import checkContiguous, committedView, latestStderr, launchExpectingExit, markDead, readManifest
+from roborovski_writer_store import (IDOracle, checkContiguous, checkKept, committedView, latestStderr, launchExpectingExit,
+                                     markDead, readManifest, requireCoreverify, verifyStore)
 
 # Hands one store from trace ingestion to the writer plugin and back, with failures after a passing preflight.
 
@@ -34,6 +35,8 @@ actionindex = os.environ.get(ACTIONINDEX_ENV)
 if not (traceNodeos and coreindex and actionindex):
     Print(f"SKIPPED: set {TRACE_NODEOS_ENV} to a nodeos built with the Roborovski trace patch, {COREINDEX_ENV} and {ACTIONINDEX_ENV}")
     sys.exit(SKIPPED)
+requireCoreverify()
+oracle = IDOracle()
 
 cluster = Cluster(unshared=args.unshared, keepRunning=args.leave_running, keepLogs=args.keep_logs)
 walletMgr = WalletMgr(True, port=TestHelper.DEFAULT_WALLET_PORT)
@@ -109,17 +112,15 @@ def takeSnapshot(node):
 
 
 def history():
-    m, blocks, _, abiIndex = committedView(core)
-    checkContiguous(m, blocks, "store")
-    return m, blocks, abiIndex
+    view = committedView(core)
+    checkContiguous(view[0], view[1], "store")
+    return view
 
 
 def keptSince(before, what):
-    m, blocks, abiIndex = history()
-    for num, digest in before[1].items():
-        assert blocks.get(num) == digest, f"{what}: committed block {num} changed"
-    assert abiIndex.startswith(before[2]), f"{what}: committed ABI index entries changed"
-    return m
+    now = history()
+    checkKept(before, now, what)
+    return now[0]
 
 
 def flagValue(cmd, flag, value):
@@ -191,11 +192,15 @@ try:
 
     Print(f"{what}: the trace writer dies at its core sync while stopping (step 3)")
     stopProc(writer)
+    ref = history()
+    verifyStore(core, f"{what} reference", oracle)
     os.environ[FAULT_ENV] = "core_synced:kill"
     writer, writerLog = start("coreindex-trace", coreindexArgs(os.path.join(dataDir, "traces")), dict(os.environ))
     del os.environ[FAULT_ENV]
     assert writer.wait(timeout=180) == -signal.SIGKILL, f"{what}: coreindex did not stop at its fault point"
+    assert "reached core_synced" in readLog(writerLog), f"{what}: the coreindex log does not show core_synced"
     before = history()
+    checkKept(ref, before, f"{what} after the step 3 kill")
     handoffHead = before[0]["head"]
 
     Print(f"{what}: a newer snapshot replaces the checked one after the preflight")
@@ -240,6 +245,7 @@ try:
     waitFor(lambda: gauge(9412, "actionindex_indexed_head_block") >= target, 120, "actionindex to continue")
     m = keptSince(before, what)
     assert m["epoch"] == before[0]["epoch"], f"{what}: the epoch changed"
+    verifyStore(core, what, oracle, ref)
     Print(f"{what}: blocks through {handoffHead} kept; the plugin appended from {handoffHead + 1}, "
           f"the follower serves {target} and actionindex continued without a reindex")
 
@@ -249,6 +255,7 @@ try:
     node.kill(signal.SIGTERM)
     markDead(node)
     before = history()
+    verifyStore(core, f"{what} reference", oracle)
     handoffHead = before[0]["head"]
     stopProc(follower)
 
@@ -295,8 +302,14 @@ try:
     waitFor(lambda: gauge(9412, "actionindex_indexed_head_block") >= target, 120, "actionindex to continue")
     m = keptSince(before, what)
     assert m["epoch"] == before[0]["epoch"], f"{what}: the epoch changed"
+    verifyStore(core, what, oracle, before)
     Print(f"{what}: blocks through {handoffHead} kept; trace ingestion appended from {handoffHead + 1} "
           f"and actionindex continued without a reindex")
+
+    stopProc(writer)
+    prodNode.kill(signal.SIGTERM)
+    markDead(prodNode)
+    oracle.check(os.path.join(Utils.getNodeDataDir(prodNodeId), "blocks"))
 
     testSuccessful = True
 finally:

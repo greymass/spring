@@ -12,7 +12,7 @@ robo=$(realpath "$2")
 trace_nodeos=$(realpath "$3")
 fixture=$(realpath -m "$4")
 build=$(pwd)
-[[ -x bin/nodeos && -d tests ]] || { echo "run from the Spring build directory" >&2; exit 2; }
+[[ -x bin/nodeos && -x bin/spring-util && -d tests ]] || { echo "run from the Spring build directory" >&2; exit 2; }
 [[ $EUID -ne 0 ]] || { echo "run as a user with sudo, not as root" >&2; exit 2; }
 mkdir -p "$out/bin"
 
@@ -27,7 +27,10 @@ mkdir -p "$out/bin"
 
 (cd "$robo/services/coreindex" && go build -o "$out/bin/coreindex" ./cmd/coreindex) || exit 1
 (cd "$robo/services/actionindex" && go build -o "$out/bin/actionindex" ./cmd/actionindex) || exit 1
+(cd "$robo/services/coreverify" && go build -o "$out/bin/coreverify" ./cmd/coreverify) || exit 1
 export ROBOROVSKI_COREINDEX=$out/bin/coreindex
+export ROBOROVSKI_COREVERIFY=$out/bin/coreverify
+export ROBOROVSKI_SPRING_UTIL=$build/bin/spring-util
 export ROBOROVSKI_ACTIONINDEX=$out/bin/actionindex
 export ROBOROVSKI_TRACE_NODEOS=$trace_nodeos
 export ROBOROVSKI_WRITER_CHAIN_FIXTURE=$fixture
@@ -48,7 +51,7 @@ if [[ ! -f $fixture/fixture.json ]]; then
    gate chain_fixture python3 tests/roborovski_writer_chain_fixture.py -v --unshared
 fi
 gate unit ./plugins/roborovski_writer_plugin/test/test_roborovski_writer_plugin
-for t in crash two_writers restart fork cutover rotation; do
+for t in controls crash two_writers restart fork cutover rotation; do
    gate "$t" python3 "tests/roborovski_writer_${t}_test.py" -v --unshared
 done
 gate disk sudo -E python3 tests/roborovski_writer_disk_test.py -v --unshared

@@ -7,12 +7,15 @@ import subprocess
 import time
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
-from roborovski_writer_store import checkContiguous, committedView, latestStderr, launchExpectingExit, markDead, readManifest
+from roborovski_writer_store import (IDOracle, checkContiguous, committedView, latestStderr, launchExpectingExit, markDead,
+                                     readManifest, requireCoreverify, verifyStore)
 
 # A second writer aimed at a running writer's core storage, ABI cache or buffer must refuse before it changes anything.
 
 Print = Utils.Print
 
+requireCoreverify()
+oracle = IDOracle()
 args = TestHelper.parse_args({"--dump-error-details", "--keep-logs", "-v", "--leave-running", "--unshared"})
 Utils.Debug = args.v
 cluster = Cluster(unshared=args.unshared, keepRunning=args.leave_running, keepLogs=args.keep_logs)
@@ -58,14 +61,11 @@ def firstContinues(prodNode, first, store, before, case):
     deadline = time.time() + 60
     while readManifest(store)["head"] < target and time.time() < deadline:
         time.sleep(0.5)
-    after, afterBlocks, _, afterIndex = committedView(store)
-    beforeM, beforeBlocks, _, beforeIndex = before
-    assert after["head"] >= target, f"{case}: the first writer reached {after['head']}, expected {target}"
-    assert after["epoch"] == beforeM["epoch"], f"{case}: the epoch changed"
-    checkContiguous(after, afterBlocks, case)
-    for num, digest in beforeBlocks.items():
-        assert afterBlocks.get(num) == digest, f"{case}: committed block {num} changed"
-    assert afterIndex.startswith(beforeIndex), f"{case}: committed ABI index entries changed"
+    now = committedView(store)
+    assert now[0]["head"] >= target, f"{case}: the first writer reached {now[0]['head']}, expected {target}"
+    assert now[0]["epoch"] == before[0]["epoch"], f"{case}: the epoch changed"
+    checkContiguous(now[0], now[1], case)
+    verifyStore(store, case, oracle, before, now)
 
 
 def sharedFilesKept(sharedRoots, beforeTrees, case):
@@ -161,6 +161,11 @@ try:
                         (store,), (ownBuf,))
     chainID = prodNode.getInfo()["chain_id"]
     coreindexRefuses(prodNode, first, store, abiDir, chainID, "trace-mode coreindex on shared storage")
+
+    for node in (first, prodNode):
+        node.kill(signal.SIGTERM)
+        markDead(node)
+    oracle.check(os.path.join(Utils.getNodeDataDir(prodNodeId), "blocks"))
 
     testSuccessful = True
 finally:

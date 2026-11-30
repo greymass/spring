@@ -1,18 +1,26 @@
 import glob
 import hashlib
+import json
 import os
+import shutil
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
 
 from TestHarness import Utils
 
+Print = Utils.Print
+
 # Reads a Roborovski store's committed view the way a reader would, for the writer gate tests.
 
 MANIFEST = struct.Struct("<8sII16s16sQII32sQIIQII")
 INDEX_ENTRY = struct.Struct("<IQIQQ")
+ABI_ENTRY = struct.Struct("<IQQ")
+ABI_RECORD_HEADER = struct.Struct("<IQI")
 RECORD_OVERHEAD = 8
 
 
@@ -40,7 +48,7 @@ def servedHead(store):
 
 
 def committedView(store, abiRoot=None):
-    """Digest of every record and ABI byte the manifest marks committed."""
+    """Digest of every committed record, plus the committed ABI data and index bytes."""
     m = readManifest(store)
     blocks = {}
     for sliceDir in sorted(glob.glob(os.path.join(store, "history_*-*"))):
@@ -63,8 +71,8 @@ def committedView(store, abiRoot=None):
             blocks[num] = hashlib.sha256(data[offset:end]).hexdigest()
     abiRoot = abiRoot or os.path.join(store, "abis")
     abiData = readCommittedPrefix(os.path.join(abiRoot, "abis.dat"), m["abiDataEnd"])
-    abiIndex = readCommittedPrefix(os.path.join(abiRoot, "abis.index"), m["abiIndexLen"] * 20)
-    return m, blocks, hashlib.sha256(abiData).hexdigest(), abiIndex
+    abiIndex = readCommittedPrefix(os.path.join(abiRoot, "abis.index"), m["abiIndexLen"] * ABI_ENTRY.size)
+    return m, blocks, abiData, abiIndex
 
 
 def readCommittedPrefix(path, size):
@@ -172,3 +180,119 @@ def committedBlockIDs(store, nums):
                 payload = subprocess.run(["zstd", "-dcq"], input=payload, capture_output=True, check=True).stdout
             ids[n] = payload[8:40].hex()
     return ids
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def viewThrough(view, upTo):
+    """The part of a committed view at or below block upTo: what a reset to upTo must retain."""
+    m, blocks, abiData, abiIndex = view
+    keep = 0
+    while keep * ABI_ENTRY.size < len(abiIndex) and ABI_ENTRY.unpack_from(abiIndex, keep * ABI_ENTRY.size)[0] <= upTo:
+        keep += 1
+    dataEnd = 0
+    if keep:
+        offset = ABI_ENTRY.unpack_from(abiIndex, (keep - 1) * ABI_ENTRY.size)[2]
+        dataEnd = offset + ABI_RECORD_HEADER.size + ABI_RECORD_HEADER.unpack_from(abiData, offset)[2]
+    return m, {n: d for n, d in blocks.items() if n <= upTo}, abiData[:dataEnd], abiIndex[:keep * ABI_ENTRY.size]
+
+
+def checkKept(reference, now, what):
+    """Every committed record, ABI index entry and ABI content byte of the reference is unchanged in now."""
+    _, refBlocks, refABI, refIndex = reference
+    _, blocks, abiData, abiIndex = now
+    assert refBlocks, f"{what}: the reference holds no committed blocks"
+    for num, digest in refBlocks.items():
+        assert blocks.get(num) == digest, f"{what}: committed block {num} changed"
+    assert abiIndex[:len(refIndex)] == refIndex, f"{what}: committed ABI index entries changed"
+    assert abiData[:len(refABI)] == refABI, f"{what}: committed ABI content changed"
+    return f"{len(refBlocks)} blocks {min(refBlocks)}-{max(refBlocks)}, {len(refIndex) // ABI_ENTRY.size} ABI entries, {len(refABI)} ABI bytes"
+
+
+COREVERIFY_ENV = "ROBOROVSKI_COREVERIFY"
+
+
+def requireCoreverify():
+    """The gates' pass check needs coreverify; without it a gate reports itself skipped, never passed."""
+    if not os.environ.get(COREVERIFY_ENV):
+        Print(f"SKIPPED: set {COREVERIFY_ENV} to a coreverify binary")
+        sys.exit(77)
+
+
+def coreverify(store):
+    """Runs the full validator over the committed view and returns its JSON report."""
+    out = subprocess.run([os.environ[COREVERIFY_ENV], "--data-path", store, "--full", "--output-json"],
+                         capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout)
+    except json.JSONDecodeError:
+        raise AssertionError(f"coreverify exit {out.returncode} without a report: {out.stderr.strip()}")
+
+
+def checkCoreverify(store, what):
+    m = readManifest(store)
+    report = coreverify(store)
+    errors = [i for i in report.get("issues") or [] if i["severity"] == "ERROR"]
+    assert report["status"] == "passed", f"{what}: coreverify failed: {errors[:5]}"
+    summary = report["summary"]
+    assert summary["committed_head"] >= m["head"], \
+        f"{what}: coreverify validated through {summary['committed_head']}, manifest head {m['head']}"
+    return summary
+
+
+class IDOracle:
+    """Collects the block IDs stores commit and checks them against an independent block log with spring-util."""
+
+    def __init__(self):
+        self.claims = {}
+        self.checks = 0
+
+    def record(self, store, what, nums=None):
+        if nums is None:
+            nums = sorted(committedView(store)[1])
+        for num, bid in committedBlockIDs(store, nums).items():
+            prev = self.claims.setdefault(num, (bid, what))
+            assert prev[0] == bid, f"{what}: block {num} is {bid}, but {prev[1]} stored {prev[0]}"
+        self.checks += 1
+        return len(nums)
+
+    def check(self, blocksDir, what="block IDs"):
+        assert self.claims, f"{what}: no block IDs were recorded"
+        nums = sorted(self.claims)
+        chain = blockLogIDs(blocksDir, nums[0], nums[-1])
+        for num in nums:
+            bid, by = self.claims[num]
+            assert num in chain, f"{what}: block {num} ({by}) is not in the block log"
+            assert chain[num] == bid, f"{what}: block {num} stored by {by} is {bid}, the block log has {chain[num]}"
+        Print(f"{what}: {len(nums)} stored block IDs {nums[0]}-{nums[-1]} from {self.checks} checks match the block log")
+
+
+def blockLogIDs(blocksDir, first, last):
+    """Block IDs in a stopped node's block log, read by spring-util from a copy so the original is untouched."""
+    springUtil = os.environ.get("ROBOROVSKI_SPRING_UTIL", os.path.join(os.getcwd(), "bin", "spring-util"))
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in ("blocks.log", "blocks.index"):
+            shutil.copy(os.path.join(blocksDir, name), tmp)
+        out = subprocess.run([springUtil, "block-log", "print-log", "--blocks-dir", tmp, "--first", str(first),
+                              "--last", str(last), "--as-json-array", "--no-pretty-print"],
+                             capture_output=True, text=True)
+    assert out.returncode == 0, f"spring-util print-log exit {out.returncode}: {out.stderr.strip()[-500:]}"
+    return {b["block_num"]: b["id"] for b in json.loads(out.stdout)}
+
+
+def verifyStore(store, what, oracle, reference=None, now=None, abiRoot=None):
+    """The gates' pass check: committed bytes kept, the full validator passes, and stored IDs go to the oracle."""
+    parts = []
+    if reference is not None:
+        parts.append("kept " + checkKept(reference, now or committedView(store, abiRoot), what))
+    summary = checkCoreverify(store, what)
+    parts.append(f"coreverify passed through block {summary['committed_head']} ({summary['total_blocks']} blocks)")
+    parts.append(f"{oracle.record(store, what)} IDs recorded")
+    Print(f"{what}: " + "; ".join(parts))

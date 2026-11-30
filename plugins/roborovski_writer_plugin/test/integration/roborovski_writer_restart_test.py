@@ -8,8 +8,8 @@ import struct
 import time
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
-from roborovski_writer_store import (checkContiguous, committedView, latestStderr, launchExpectingExit, markDead,
-                                     readManifest, waitForExit)
+from roborovski_writer_store import (IDOracle, checkContiguous, checkKept, committedView, crc32c, latestStderr,
+                                     launchExpectingExit, markDead, readManifest, requireCoreverify, verifyStore, waitForExit)
 
 # One scenario per row of the writer's restart and recovery table; the removed-suffix row is in the rotation test.
 
@@ -26,15 +26,9 @@ writerId = 1
 snapWriterId = 2
 FAULT_ENV = "ROBOROVSKI_WRITER_FAULT"
 REPLAY = "--replay-blockchain"
-
-
-def crc32c(data):
-    crc = 0xFFFFFFFF
-    for b in data:
-        crc ^= b
-        for _ in range(8):
-            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
-    return crc ^ 0xFFFFFFFF
+BINDING = "store.binding"
+requireCoreverify()
+oracle = IDOracle()
 
 
 def outputDigest(store):
@@ -93,15 +87,47 @@ def waitCommitted(store, target, what, timeout=120):
 
 
 def keptAndContinues(prodNode, store, before, what):
-    beforeM, beforeBlocks, _, beforeIndex = before
-    waitCommitted(store, prodNode.getIrreversibleBlockNum() + 3, what)
-    after, afterBlocks, _, afterIndex = committedView(store)
-    checkContiguous(after, afterBlocks, what)
-    assert after["epoch"] == beforeM["epoch"], f"{what}: the epoch changed"
-    for num, digest in beforeBlocks.items():
-        assert afterBlocks.get(num) == digest, f"{what}: committed block {num} changed"
-    assert afterIndex.startswith(beforeIndex), f"{what}: committed ABI index entries changed"
-    return after, afterBlocks
+    waitCommitted(store, max(prodNode.getIrreversibleBlockNum(), before[0]["head"]) + 3, what)
+    now = committedView(store)
+    checkContiguous(now[0], now[1], what)
+    assert now[0]["epoch"] == before[0]["epoch"], f"{what}: the epoch changed"
+    verifyStore(store, what, oracle, before, now)
+    return now[0], now[1]
+
+
+def reference(store, what):
+    """The committed view before a fault, checked by the same validator and oracle as the result."""
+    view = committedView(store)
+    checkContiguous(view[0], view[1], f"{what} reference")
+    verifyStore(store, f"{what} reference", oracle)
+    return view
+
+
+def bindingChainID(root):
+    with open(os.path.join(root, BINDING), "rb") as f:
+        return f.read()[16:48]
+
+
+def forgetChainID(root):
+    """Rewrites a binding as a writer leaves it before the chain ID is known: zero chain ID, valid checksum."""
+    path = os.path.join(root, BINDING)
+    with open(path, "rb") as f:
+        b = bytearray(f.read())
+    b[16:48] = bytes(32)
+    b[92:96] = struct.pack("<I", crc32c(bytes(b[:92])))
+    with open(path, "wb") as f:
+        f.write(b)
+
+
+def killedAtStartup(node, point, what):
+    """Starts a stopped writer armed to die at a startup fault point and checks it died there."""
+    os.environ[FAULT_ENV] = f"{point}:kill"
+    try:
+        code = launchExpectingExit(node, {}, 180)
+    finally:
+        del os.environ[FAULT_ENV]
+    assert code == -signal.SIGKILL, f"{what}: writer exit {code}, expected SIGKILL at {point}"
+    assert f"ROBOROVSKI_WRITER_FAULT reached {point}" in latestStderr(node), f"{what}: the log does not show {point}"
 
 
 CONTROLLER_FATAL = "Shutting down due to controller_emit_signal_exception"
@@ -213,6 +239,7 @@ try:
 
     what = "an append or publication was interrupted"
     stop(writer)
+    ref = reference(store, what)
     os.environ[FAULT_ENV] = f"core_synced:kill:{prodNode.getIrreversibleBlockNum() + 8}"
     try:
         relaunch(writer)
@@ -221,9 +248,13 @@ try:
         del os.environ[FAULT_ENV]
     assert code == -signal.SIGKILL, f"{what}: writer exit {code}, expected SIGKILL"
     markDead(writer)
+    assert "ROBOROVSKI_WRITER_FAULT reached core_synced" in latestStderr(writer), f"{what}: the log does not show core_synced"
     before = committedView(store)
+    checkKept(ref, before, f"{what} after the kill")
+    assert before[0]["head"] > ref[0]["head"], f"{what}: nothing was committed past the reference before the kill"
     relaunch(writer, REPLAY)
-    keptAndContinues(prodNode, store, before, what)
+    keptAndContinues(prodNode, store, ref, what)
+    keptAndContinues(prodNode, store, before, f"{what}, against the view the kill left")
     Print(f"{what}: committed blocks through {before[0]['head']} kept, none stored twice")
 
     what = "committed history has a conflicting identity"
@@ -247,16 +278,58 @@ try:
     keptAndContinues(prodNode, store, before, f"{what}, after the operator restored block {head}")
 
     what = "nodeos cannot open its saved state after a crash"
+    ref = committedView(store)
     writer.kill(signal.SIGKILL)
     markDead(writer)
     before = committedView(store)
+    checkKept(ref, before, f"{what} after the kill")
     code = launchExpectingExit(writer, {}, 60)
     assert code not in (None, 0), f"{what}: nodeos started on a dirty database (exit {code})"
     after = committedView(store)
-    assert after[1] == before[1] and after[3] == before[3], f"{what}: committed history changed"
+    assert after[1:] == before[1:], f"{what}: committed history changed"
     relaunch(writer, REPLAY)
     keptAndContinues(prodNode, store, before, what)
     Print(f"{what}: nodeos exited {code}; committed history kept and replay continued it")
+
+    what = "the ABI history is missing at startup"
+    stop(writer)
+    ref = reference(store, what)
+    abiData = os.path.join(store, "abis", "abis.dat")
+    os.rename(abiData, abiData + ".aside")
+    refuses(writer, store, {}, [], "ABI cache holds 0 data", what, True)
+    os.rename(abiData + ".aside", abiData)
+    relaunch(writer, REPLAY)
+    keptAndContinues(prodNode, store, ref, f"{what}, after the operator restored abis.dat")
+
+    what = "adoption interrupted between the binding writes"
+    stop(writer)
+    ref = reference(store, what)
+    for path in (os.path.join(store, "control"), os.path.join(store, "buffer")):
+        shutil.rmtree(path)
+    for root in (store, os.path.join(store, "abis")):
+        os.remove(os.path.join(root, BINDING))
+    killedAtStartup(writer, "core_binding_written", what)
+    assert os.path.exists(os.path.join(store, BINDING)), f"{what}: no core binding after the kill"
+    assert not os.path.exists(os.path.join(store, "abis", BINDING)), f"{what}: the ABI binding was written before the kill"
+    assert not os.path.exists(os.path.join(store, "control", "manifest")), f"{what}: a manifest preceded the ABI binding"
+    relaunch(writer, REPLAY)
+    keptAndContinues(prodNode, store, ref, what)
+    Print(f"{what}: the restart finished the adoption of blocks {min(ref[1])}-{ref[0]['head']}")
+
+    what = "chain ID recording interrupted between the binding writes"
+    stop(writer)
+    ref = reference(store, what)
+    chainID = bindingChainID(store)
+    assert chainID != bytes(32), f"{what}: the store has no chain ID to record again"
+    for root in (store, os.path.join(store, "abis")):
+        forgetChainID(root)
+    killedAtStartup(writer, "chain_id_core_written", what)
+    assert bindingChainID(store) == chainID, f"{what}: the core binding does not hold the chain ID"
+    assert bindingChainID(os.path.join(store, "abis")) == bytes(32), f"{what}: the ABI binding was written before the kill"
+    relaunch(writer, REPLAY)
+    keptAndContinues(prodNode, store, ref, what)
+    assert bindingChainID(os.path.join(store, "abis")) == chainID, f"{what}: the restart did not record the chain ID"
+    Print(f"{what}: the restart recorded the chain ID in the ABI binding and kept the history")
 
     what = "fresh core store and ABI cache from a snapshot"
     snapshot, snapHead = takeSnapshot(prodNode)
@@ -275,6 +348,7 @@ try:
     sliceStart = (snapHead // 10000) * 10000 + 1
     assert any(d.startswith(f"history_{sliceStart:010d}-") for d in os.listdir(snapStore)), \
         f"{what}: no partial first slice starting at {sliceStart}"
+    verifyStore(snapStore, what, oracle)
     Print(f"{what}: seeded {len(seeded)} ABIs at block {snapHead}, history from block {snapHead + 1}")
 
     what = "snapshot too new to execute the first missing block"
@@ -295,6 +369,10 @@ try:
     freshFromSnapshot(snapWriter, snapshot)
     keptAndContinues(prodNode, snapStore, before, what)
     Print(f"{what}: verified blocks {snapHead + 1}-{before[0]['head']} and appended from {before[0]['head'] + 1}")
+
+    for node in (writer, snapWriter, prodNode):
+        stop(node)
+    oracle.check(os.path.join(Utils.getNodeDataDir(prodNodeId), "blocks"))
 
     testSuccessful = True
 finally:

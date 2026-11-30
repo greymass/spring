@@ -8,8 +8,8 @@ import sys
 import time
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
-from roborovski_writer_store import (HeadWatcher, checkContiguous, committedView, latestStderr, launchExpectingExit,
-                                     markDead, readManifest, servedHead)
+from roborovski_writer_store import (HeadWatcher, IDOracle, checkContiguous, checkKept, committedView, latestStderr,
+                                     launchExpectingExit, markDead, readManifest, requireCoreverify, servedHead, verifyStore)
 
 # Low space, I/O errors and power loss on loop-backed device-mapper volumes; needs root and dm-flakey.
 
@@ -20,6 +20,8 @@ Utils.Debug = args.v
 if os.geteuid() != 0:
     Print("roborovski_writer_disk_test needs root for loop devices and device-mapper")
     sys.exit(1)
+requireCoreverify()
+oracle = IDOracle()
 
 cluster = Cluster(unshared=args.unshared, keepRunning=args.leave_running, keepLogs=args.keep_logs)
 walletMgr = WalletMgr(True, port=TestHelper.DEFAULT_WALLET_PORT)
@@ -151,10 +153,23 @@ def launchPaused(node, fault):
     node.killed = False
 
 
-def cleanStop(node):
+def view():
+    return committedView(core.mount, abiDisk.mount)
+
+
+def verify(what, ref=None, now=None):
+    verifyStore(core.mount, what, oracle, ref, now, abiRoot=abiDisk.mount)
+
+
+def cleanStop(node, what=None):
+    """Stops the writer and returns its committed view, checked as the reference for the fault that follows."""
     node.kill(signal.SIGTERM)
     markDead(node)
-    return committedView(core.mount, abiDisk.mount)
+    ref = view()
+    if what:
+        checkContiguous(ref[0], ref[1], f"{what} reference")
+        verify(f"{what} reference")
+    return ref
 
 
 def recovered(prodNode, before, lastSeen, what):
@@ -172,12 +187,10 @@ def recovered(prodNode, before, lastSeen, what):
         watcher.stop.set()
         watcher.join()
     assert watcher.regressed is None, f"{what}: a reader saw the head move from {watcher.regressed[0]} to {watcher.regressed[1]}"
-    m, blocks, _, abiIndex = committedView(core.mount, abiDisk.mount)
-    checkContiguous(m, blocks, what)
-    for num, digest in before[1].items():
-        if num <= onDisk["head"]:
-            assert blocks.get(num) == digest, f"{what}: committed block {num} changed"
-    assert abiIndex.startswith(before[3]), f"{what}: committed ABI index entries changed"
+    now = view()
+    m = now[0]
+    checkContiguous(m, now[1], what)
+    verify(what, before if before[1] else None, now)
     Print(f"{what}: recovered from block {onDisk['head']} to {m['head']} with no operator action")
     assert problem is None, problem
 
@@ -198,13 +211,13 @@ def watchedFault(what, start):
 def lowSpace(prodNode, disk, phase):
     what = f"low space on {disk.name} {phase}"
     if phase == "before startup":
-        before = cleanStop(writer)
+        before = cleanStop(writer, what)
         disk.fill(HEADROOM_MB * MIB - MIB)
         lastSeen = (before[0]["epoch"], before[0]["head"])
         code = launchExpectingExit(writer, {}, 60)
         assert code not in (None, 0), f"{what}: nodeos started below the reserve (exit {code})"
     elif phase == "live":
-        before = cleanStop(writer)
+        before = cleanStop(writer, what)
         assert relaunch(writer), f"{what}: the writer did not restart"
 
         def go():
@@ -234,14 +247,15 @@ def lowSpace(prodNode, disk, phase):
     else:
         assert relaunch(writer, REPLAY), f"{what}: the writer did not restart"
         waitCommitted(prodNode.getIrreversibleBlockNum() + 3, what)
-        m, blocks, _, _ = committedView(core.mount, abiDisk.mount)
+        m, blocks, _, _ = view()
         checkContiguous(m, blocks, what)
+        verify(what)
         Print(f"{what}: a fresh store reached block {m['head']} once space returned")
 
 
 def ioError(prodNode, disk):
     what = f"I/O errors on {disk.name}"
-    before = cleanStop(writer)
+    before = cleanStop(writer, what)
     assert relaunch(writer), f"{what}: the writer did not restart"
     waitCommitted(before[0]["head"] + 5, what)
 
@@ -259,7 +273,7 @@ def ioError(prodNode, disk):
 
 def powerLoss(prodNode, point):
     what = f"power loss after {point}"
-    before = cleanStop(writer)
+    before = cleanStop(writer, what)
     fromBlock = prodNode.getIrreversibleBlockNum() + 8
 
     def go():
@@ -311,6 +325,9 @@ def freshStoreToLive(prodNode):
         headAtCut, _, committedAtCut = last
         assert headAtCut > committedAtCut, f"{what}: nodeos head {headAtCut} is not above committed block {committedAtCut}"
         lastSeen = servedHead(core.mount)
+        ref = view()
+        checkContiguous(ref[0], ref[1], f"{what} reference")
+        verify(f"{what} reference")
         for d in disks:
             d.suspend()
         for d in disks:
@@ -324,8 +341,10 @@ def freshStoreToLive(prodNode):
         for d in disks:
             d.remount()
 
-        m, blocks, _, _ = committedView(core.mount, abiDisk.mount)
+        survived = view()
+        m, blocks = survived[0], survived[1]
         checkContiguous(m, blocks, what)
+        checkKept(ref, survived, f"{what}, the settled commits across the cut")
         assert m["abiIndexLen"] > 0, f"{what}: the surviving manifest commits no ABI entries"
         assert (m["epoch"], m["head"]) >= lastSeen, \
             f"{what}: a reader saw block {lastSeen[1]} published, but only block {m['head']} survived on disk"
@@ -336,10 +355,9 @@ def freshStoreToLive(prodNode):
     finally:
         prodNode.processUrllibRequest("producer", "resume", exitOnError=True)
     waitCommitted(headAtCut + 3, what)
-    after, afterBlocks, _, _ = committedView(core.mount, abiDisk.mount)
-    checkContiguous(after, afterBlocks, what)
-    for num, digest in blocks.items():
-        assert afterBlocks.get(num) == digest, f"{what}: committed block {num} changed"
+    after = view()
+    checkContiguous(after[0], after[1], what)
+    verify(what, survived, after)
     Print(f"{what}: blocks {m['head'] + 1}-{headAtCut}, which nodeos did not execute again, came from the buffer")
 
 
@@ -392,6 +410,14 @@ try:
     for disk in disks:
         for phase in ("live", "before startup", "during replay"):
             case(lowSpace, prodNode, disk, phase)
+
+    writer.kill(signal.SIGTERM)
+    markDead(writer)
+    prodNode.kill(signal.SIGTERM)
+    try:
+        oracle.check(os.path.join(Utils.getNodeDataDir(prodNodeId), "blocks"))
+    except AssertionError as e:
+        failures.append(str(e))
 
     for f in failures:
         Print(f"FAILED {f}")

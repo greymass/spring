@@ -7,13 +7,15 @@ import time
 import urllib.request
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr, CORE_SYMBOL, createAccountKeys
-from roborovski_writer_store import (checkContiguous, committedBlockIDs, committedView, latestStderr,
-                                     launchExpectingExit, markDead, readManifest)
+from roborovski_writer_store import (IDOracle, checkContiguous, committedBlockIDs, committedView, latestStderr,
+                                     launchExpectingExit, markDead, readManifest, requireCoreverify, verifyStore)
 
 # Splits a 21-producer Savanna network at its bridge node, then checks what each writer commits once one branch wins.
 
 Print = Utils.Print
 
+requireCoreverify()
+oracle = IDOracle()
 args = TestHelper.parse_args({"--dump-error-details", "--keep-logs", "-v", "--leave-running", "--unshared"})
 Utils.Debug = args.v
 cluster = Cluster(unshared=args.unshared, keepRunning=args.leave_running, keepLogs=args.keep_logs)
@@ -95,6 +97,11 @@ try:
     for w in writers:
         waitFor(lambda: os.path.exists(os.path.join(store(w), "control", "manifest")), 60, f"node {w.nodeId} first commit")
 
+    references = {}
+    for w in writers:
+        references[w.nodeId] = committedView(store(w))
+        checkContiguous(references[w.nodeId][0], references[w.nodeId][1], f"node {w.nodeId} reference")
+        verifyStore(store(w), f"node {w.nodeId} reference", oracle)
     libBefore = min(n.getIrreversibleBlockNum() for n in prodNodes)
     Print(f"Partition the producers at LIB {libBefore} by stopping the bridge for {PARTITION_SECONDS} s")
     bridge.kill(signal.SIGTERM)
@@ -137,6 +144,7 @@ try:
         ids = committedBlockIDs(store(w), nums)
         wrong = [n for n in nums if ids.get(n) != chain[n]]
         assert not wrong, f"node {w.nodeId} committed blocks {wrong[:5]} that are not on the winning branch"
+        verifyStore(store(w), f"node {w.nodeId} after the partition", oracle, references[w.nodeId])
     Print(f"Every writer committed only winning-branch blocks {nums[0]}-{nums[-1]}")
 
     what = "the buffer bound"
@@ -152,7 +160,7 @@ try:
     assert code is not None, f"{what}: the writer kept running past its buffer bound"
     assert CONTROLLER_FATAL in log and "MiB bound" in log, f"{what}: the writer did not stop on the bound"
     after = committedView(store(bridge))
-    assert after[1] == before[1] and after[3] == before[3], f"{what}: committed history changed"
+    assert after[1:] == before[1:], f"{what}: committed history changed"
     for f, size in bufBefore.items():
         path = os.path.join(bufDir, f)
         assert os.path.exists(path) and os.path.getsize(path) >= size, f"{what}: buffer file {f} lost data"
@@ -160,7 +168,13 @@ try:
     waitFor(lambda: readManifest(store(bridge))["head"] > before[0]["head"] + 5, 120, f"{what} recovery")
     m, blocks, _, _ = committedView(store(bridge))
     checkContiguous(m, blocks, f"{what} recovery")
+    verifyStore(store(bridge), f"{what} recovery", oracle, before)
     Print(f"{what}: the writer stopped with its buffer intact and continued after a restart")
+
+    for node in cluster.getNodes():
+        node.kill(signal.SIGTERM)
+        markDead(node)
+    oracle.check(os.path.join(Utils.getNodeDataDir(prodNodes[0].nodeId), "blocks"))
 
     testSuccessful = True
 finally:

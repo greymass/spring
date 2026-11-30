@@ -5,13 +5,14 @@ import signal
 import time
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
-from roborovski_writer_store import (HeadWatcher, checkContiguous, committedView, latestStderr, markDead, readManifest, servedHead,
-                                     waitForExit)
+from roborovski_writer_store import (HeadWatcher, IDOracle, checkContiguous, checkKept, committedView, latestStderr, markDead,
+                                     readManifest, requireCoreverify, servedHead, verifyStore, waitForExit)
 
 # Kills the writer at each live persistence boundary and checks recovery without operator action.
 
 Print = Utils.Print
 
+requireCoreverify()
 args = TestHelper.parse_args({"--dump-error-details", "--keep-logs", "-v", "--leave-running", "--unshared"})
 Utils.Debug = args.v
 cluster = Cluster(unshared=args.unshared, keepRunning=args.leave_running, keepLogs=args.keep_logs)
@@ -24,9 +25,14 @@ FAULT_ENV = "ROBOROVSKI_WRITER_FAULT"
 LIVE_POINTS = ["buffer_synced", "abi_synced", "core_synced", "manifest_renamed", "manifest_dir_synced", "published_renamed"]
 
 
-def crashAndRecover(prodNode, writer, store, point):
-    Print(f"Fault {point}: arm and relaunch the writer")
+def crashAndRecover(prodNode, writer, store, point, oracle):
+    Print(f"Fault {point}: stop the writer and record the committed reference")
     writer.kill(signal.SIGTERM)
+    reference = committedView(store)
+    checkContiguous(reference[0], reference[1], f"{point} reference")
+    assert reference[2] and reference[3], f"{point}: the reference holds no committed ABI content"
+    verifyStore(store, f"{point} reference", oracle)
+
     fromBlock = prodNode.getIrreversibleBlockNum() + 8
     os.environ[FAULT_ENV] = f"{point}:kill:{fromBlock}"
     try:
@@ -39,9 +45,12 @@ def crashAndRecover(prodNode, writer, store, point):
     log = latestStderr(writer)
     assert f"ROBOROVSKI_WRITER_FAULT reached {point}" in log, f"{point}: the log does not show the fault point"
 
-    before, beforeBlocks, beforeABI, beforeIndex = committedView(store)
-    checkContiguous(before, beforeBlocks, f"{point} after the kill")
-    Print(f"Fault {point}: killed with block {before['head']} committed; restart with the replay a dirty chainbase needs")
+    killed = committedView(store)
+    checkContiguous(killed[0], killed[1], f"{point} after the kill")
+    checkKept(reference, killed, f"{point} after the kill")
+    assert killed[0]["head"] > reference[0]["head"], \
+        f"{point}: the writer committed nothing past the reference block {reference[0]['head']} before the kill"
+    Print(f"Fault {point}: killed with block {killed[0]['head']} committed; restart with the replay a dirty chainbase needs")
 
     watcher = HeadWatcher(store, servedHead(store))
     watcher.start()
@@ -55,14 +64,12 @@ def crashAndRecover(prodNode, writer, store, point):
     watcher.join()
     assert watcher.regressed is None, f"{point}: a reader saw the head move from {watcher.regressed[0]} to {watcher.regressed[1]}"
 
-    after, afterBlocks, afterABI, afterIndex = committedView(store)
-    assert after["head"] >= target, f"{point}: writer reached {after['head']}, expected {target}"
-    assert after["epoch"] == before["epoch"], f"{point}: epoch changed across the crash"
-    checkContiguous(after, afterBlocks, f"{point} after recovery")
-    for num, digest in beforeBlocks.items():
-        assert afterBlocks.get(num) == digest, f"{point}: committed block {num} changed across the crash"
-    assert afterIndex.startswith(beforeIndex), f"{point}: committed ABI index entries changed"
-    Print(f"Fault {point}: recovered to block {after['head']}, committed blocks {min(beforeBlocks)}-{before['head']} unchanged")
+    after = committedView(store)
+    assert after[0]["head"] >= target, f"{point}: writer reached {after[0]['head']}, expected {target}"
+    assert after[0]["epoch"] == reference[0]["epoch"], f"{point}: epoch changed across the crash"
+    checkContiguous(after[0], after[1], f"{point} after recovery")
+    checkKept(killed, after, f"{point} after recovery, against the view the kill left")
+    verifyStore(store, f"{point} after recovery", oracle, reference, after)
 
 
 try:
@@ -90,8 +97,13 @@ try:
     m, blocks, _, _ = committedView(store)
     checkContiguous(m, blocks, "first commit")
 
+    oracle = IDOracle()
     for point in LIVE_POINTS:
-        crashAndRecover(prodNode, writer, store, point)
+        crashAndRecover(prodNode, writer, store, point, oracle)
+
+    writer.kill(signal.SIGTERM)
+    prodNode.kill(signal.SIGTERM)
+    oracle.check(os.path.join(Utils.getNodeDataDir(prodNodeId), "blocks"))
 
     testSuccessful = True
 finally:
