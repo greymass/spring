@@ -46,7 +46,7 @@ store = os.path.join(dataDir, "roborovski")
 runs = 0
 
 
-def startNode(fault=None):
+def startNode(fault=None, extra=()):
     global runs
     runs += 1
     env = dict(os.environ)
@@ -55,7 +55,7 @@ def startNode(fault=None):
         env[FAULT_ENV] = fault
     cmd = [Utils.EosServerPath, "--data-dir", dataDir, "--config-dir", dataDir, "--replay-blockchain",
            "--plugin", "eosio::roborovski_writer_plugin", "--roborovski-writer-headroom-mb", "256",
-           "--http-server-address", "127.0.0.1:8888", "--chain-state-db-size-mb", "4096"]
+           "--http-server-address", "127.0.0.1:8888", "--chain-state-db-size-mb", "4096", *extra]
     log = open(os.path.join(work, f"stderr.{runs}.txt"), "w")
     return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env), log.name
 
@@ -86,7 +86,12 @@ def stopNode(proc):
 def crashAt(point, fromBlock):
     Print(f"Fault {point}: replay with the fault armed from block {fromBlock}")
     proc, log = startNode(f"{point}:kill" if fromBlock is None else f"{point}:kill:{fromBlock}")
-    code = proc.wait(timeout=900)
+    try:
+        code = proc.wait(timeout=900)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise AssertionError(f"{point}: nodeos did not reach the fault point within 900 s")
     assert code == -signal.SIGKILL, f"{point}: nodeos exit {code}, expected SIGKILL"
     assert f"ROBOROVSKI_WRITER_FAULT reached {point}" in logText(log), f"{point}: the log does not show the fault point"
     if not os.path.exists(os.path.join(store, "control", "manifest")) or readManifest(store)["head"] == 0:
@@ -171,10 +176,10 @@ try:
 
     Print("segment_reclaimed: replay into an empty store, stopping cleanly at block 5000 for the reference")
     shutil.rmtree(store)
-    proc, _ = startNode()
-    waitHead(proc, 5000, "segment_reclaimed reference")
-    stopNode(proc)
+    proc, _ = startNode(extra=("--terminate-at-block", "5000"))
+    assert proc.wait(timeout=900) == 0, "segment_reclaimed: nodeos did not stop cleanly at block 5000"
     ref = reference("segment_reclaimed")
+    assert ref[0]["head"] < SLICE, f"segment_reclaimed: the reference already reaches block {ref[0]['head']}"
     before = crashAt("segment_reclaimed", SLICE)
     assert before[0]["head"] >= SLICE, f"segment_reclaimed: killed at committed block {before[0]['head']}"
     checkKept(ref, before, "segment_reclaimed after the kill")

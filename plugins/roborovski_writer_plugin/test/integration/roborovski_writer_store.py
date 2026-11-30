@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from datetime import datetime
 
 from TestHarness import Utils
@@ -289,10 +290,65 @@ def blockLogIDs(blocksDir, first, last):
 
 def verifyStore(store, what, oracle, reference=None, now=None, abiRoot=None):
     """The gates' pass check: committed bytes kept, the full validator passes, and stored IDs go to the oracle."""
+    now = now or committedView(store, abiRoot)
     parts = []
     if reference is not None:
-        parts.append("kept " + checkKept(reference, now or committedView(store, abiRoot), what))
+        parts.append("kept " + checkKept(reference, now, what))
     summary = checkCoreverify(store, what)
     parts.append(f"coreverify passed through block {summary['committed_head']} ({summary['total_blocks']} blocks)")
-    parts.append(f"{oracle.record(store, what)} IDs recorded")
+    parts.append(f"{oracle.record(store, what, sorted(now[1]))} IDs recorded")
     Print(f"{what}: " + "; ".join(parts))
+
+
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def headSlice(store):
+    m = readManifest(store)
+    first = (m["head"] - 1) // 10000 * 10000 + 1
+    return os.path.join(store, f"history_{first:010d}-{first + 9999:010d}"), m
+
+
+def indexEntry(sliceDir, num):
+    with open(os.path.join(sliceDir, "blocks.index"), "rb") as f:
+        index = f.read()
+    for i in range((len(index) - 4) // INDEX_ENTRY.size):
+        entry = INDEX_ENTRY.unpack_from(index, 4 + i * INDEX_ENTRY.size)
+        if entry[0] == num:
+            return i, entry
+    raise AssertionError(f"block {num} is not in {sliceDir}")
+
+
+def rewriteBlockID(store, num):
+    """Stores block num again with one byte of its ID changed, as a valid record the manifest commits."""
+    sliceDir, m = headSlice(store)
+    i, (_, offset, size, globMin, globMax) = indexEntry(sliceDir, num)
+    dataPath = os.path.join(sliceDir, "data.log")
+    with open(dataPath, "rb") as f:
+        f.seek(offset + 4)
+        frame = f.read(size)
+    compressed = frame[:4] == ZSTD_MAGIC
+    payload = subprocess.run(["zstd", "-dcq"], input=frame, capture_output=True, check=True).stdout if compressed else frame
+    assert struct.unpack_from("<I", payload, 0)[0] == num, f"the record at block {num} names another block"
+    forged = bytearray(payload)
+    forged[8] ^= 0xFF
+    frame = bytes(forged)
+    if compressed:
+        frame = subprocess.run(["zstd", "-cq"], input=frame, capture_output=True, check=True).stdout
+    record = struct.pack("<I", len(frame)) + frame + struct.pack("<I", zlib.crc32(frame))
+    with open(dataPath, "r+b") as f:
+        f.truncate(m["sliceDataEnd"])
+        f.seek(m["sliceDataEnd"])
+        f.write(record)
+    with open(os.path.join(sliceDir, "blocks.index"), "r+b") as f:
+        f.seek(4 + i * INDEX_ENTRY.size)
+        f.write(INDEX_ENTRY.pack(num, m["sliceDataEnd"], len(frame), globMin, globMax))
+    for name in ("manifest", "published"):
+        path = os.path.join(store, "control", name)
+        with open(path, "rb") as f:
+            raw = bytearray(f.read())
+        struct.pack_into("<Q", raw, 96, m["sliceDataEnd"] + len(record))
+        struct.pack_into("<I", raw, 124, crc32c(bytes(raw[:124])))
+        with open(path, "wb") as f:
+            f.write(raw)
+    return bytes(forged[8:40]).hex()

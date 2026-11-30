@@ -8,8 +8,9 @@ import struct
 import time
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
-from roborovski_writer_store import (IDOracle, checkContiguous, checkKept, committedView, crc32c, latestStderr,
-                                     launchExpectingExit, markDead, readManifest, requireCoreverify, verifyStore, waitForExit)
+from roborovski_writer_store import (IDOracle, checkContiguous, checkKept, committedView, crc32c, headSlice, latestStderr,
+                                     launchExpectingExit, markDead, readManifest, requireCoreverify, rewriteBlockID,
+                                     verifyStore, waitForExit)
 
 # One scenario per row of the writer's restart and recovery table; the removed-suffix row is in the rotation test.
 
@@ -257,7 +258,7 @@ try:
     keptAndContinues(prodNode, store, before, f"{what}, against the view the kill left")
     Print(f"{what}: committed blocks through {before[0]['head']} kept, none stored twice")
 
-    what = "committed history has a conflicting identity"
+    what = "the committed head record differs from the stored head block"
     stop(writer)
     controlPaths = [os.path.join(store, "control", name) for name in ("manifest", "published")]
     with open(controlPaths[0], "rb") as f:
@@ -269,13 +270,27 @@ try:
         with open(path, "wb") as f:
             f.write(forged)
     head = readManifest(store)["head"]
-    refuses(writer, store, {}, [(REPLAY, None)], "in committed history; stop and repair core storage", what, False)
+    refuses(writer, store, {}, [], f"committed head block {head}", what, True)
     for path in controlPaths:
         with open(path, "wb") as f:
             f.write(original)
     before = committedView(store)
     relaunch(writer, REPLAY)
-    keptAndContinues(prodNode, store, before, f"{what}, after the operator restored block {head}")
+    keptAndContinues(prodNode, store, before, f"{what}, after the operator restored the manifest")
+
+    what = "committed history has a conflicting identity"
+    stop(writer)
+    before = committedView(store)
+    num = before[0]["head"] - 10
+    sliceDir, _ = headSlice(store)
+    saved = {p: open(p, "rb").read() for p in controlPaths + [os.path.join(sliceDir, n) for n in ("data.log", "blocks.index")]}
+    rewriteBlockID(store, num)
+    refuses(writer, store, {}, [(REPLAY, None)], "in committed history; stop and repair core storage", what, False)
+    for path, data in saved.items():
+        with open(path, "wb") as f:
+            f.write(data)
+    relaunch(writer, REPLAY)
+    keptAndContinues(prodNode, store, before, f"{what}, after the operator restored block {num}")
 
     what = "nodeos cannot open its saved state after a crash"
     ref = committedView(store)
