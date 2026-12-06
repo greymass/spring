@@ -142,6 +142,8 @@ struct roborovski_writer_plugin_impl {
    bool     failed         = false;
    bool     caught_up      = false;
    bool     needs_seed     = false;
+   bool     initialized    = false;
+   bool     stopped        = false;
    uint32_t first_block    = 0;
    uint32_t since_commit   = 0;
    size_t   warned_pending = 0;
@@ -163,13 +165,7 @@ struct roborovski_writer_plugin_impl {
 
    ~roborovski_writer_plugin_impl() {
       // A replay stopped before plugin_startup never reaches plugin_shutdown.
-      if (!held.empty()) {
-         try {
-            spill();
-         } catch (const std::exception& e) {
-            fc_elog(_roborovski_writer_log, "Roborovski writer failed to buffer its held blocks: ${e}", ("e", e.what()));
-         }
-      }
+      stop();
       if (zstd_ctx)
          ZSTD_freeCCtx(zstd_ctx);
    }
@@ -177,6 +173,7 @@ struct roborovski_writer_plugin_impl {
    void plugin_initialize(const variables_map& options);
    void plugin_startup();
    void plugin_shutdown();
+   void stop();
    void register_http();
 
    void on_applied_transaction(const transaction_trace_ptr& trace, const packed_transaction_ptr& ptrx);
@@ -304,6 +301,7 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
    }));
 
    register_http();
+   initialized = true;
 }
 
 void roborovski_writer_plugin_impl::register_http() {
@@ -341,12 +339,17 @@ void roborovski_writer_plugin_impl::plugin_startup() {
    fc_ilog(_roborovski_writer_log, "Roborovski writer started live at committed block ${b}", ("b", committed_head()));
 }
 
-void roborovski_writer_plugin_impl::plugin_shutdown() {
+void roborovski_writer_plugin_impl::plugin_shutdown() { stop(); }
+
+void roborovski_writer_plugin_impl::stop() {
+   if (stopped)
+      return;
+   stopped = true;
    applied_transaction_connection.reset();
    block_start_connection.reset();
    accepted_block_connection.reset();
    irreversible_block_connection.reset();
-   if (!out)
+   if (!initialized)
       return;
    try {
       if (!failed)

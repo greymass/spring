@@ -72,7 +72,7 @@ roborovski-writer-abi-dir = /data/roborovski/core/abis
 | `roborovski-writer-buffer-limit-mb` | `16384` | The most buffered output in MiB awaiting irreversibility. nodeos stops above it. |
 | `roborovski-writer-log-interval` | `0` (off) | Seconds between ingestion rate lines on the `roborovski_writer_perf` logger, in coreindex's trace sync line format, for example `Block: 280204974 / 280219472 (100.0%) 2999 BPS \| 1.7 MB (608 B/blk) \| 3.0 acts/blk, 2.5 txns/blk \| glob: 367044615 \| writer: 69 of 1000 ms`. During replay the plugin commits every 1,000 blocks, and an interval of 3 seconds or more smooths those batches. |
 
-Leave `read-mode` at its default, `head`. The plugin captures each block as nodeos applies it, holds it through forks in the buffer, and writes it once it is irreversible. Core storage holds irreversible history only. During a replay, nodeos makes each block irreversible as it applies it, so the plugin keeps blocks in memory until the next commit and writes any it still holds to the buffer when nodeos stops, fails or goes live.
+Leave `read-mode` at its default, `head`. The plugin captures each block as nodeos applies it, holds it through forks in the buffer, and writes it once it is irreversible. Core storage holds irreversible history only. During a replay, nodeos makes each block irreversible as it applies it, so the plugin keeps blocks in memory until the next commit. When nodeos stops, including partway through a replay, the plugin commits every block nodeos applied; when it fails or goes live, the plugin writes any blocks it still holds to the buffer.
 
 Replay optimizations stay on unless nodeos runs with `--disable-replay-opts`, and replayed blocks produce the same traces either way.
 
