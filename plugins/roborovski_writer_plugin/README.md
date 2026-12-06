@@ -72,7 +72,7 @@ roborovski-writer-abi-dir = /data/roborovski/core/abis
 | `roborovski-writer-buffer-limit-mb` | `16384` | The most buffered output in MiB awaiting irreversibility. nodeos stops above it. |
 | `roborovski-writer-log-interval` | `0` (off) | Seconds between ingestion rate lines on the `roborovski_writer_perf` logger, in coreindex's trace sync line format, for example `Block: 280204974 / 280219472 (100.0%) 2999 BPS \| 1.7 MB (608 B/blk) \| 3.0 acts/blk, 2.5 txns/blk \| glob: 367044615 \| writer: 69 of 1000 ms`. During replay the plugin commits every 1,000 blocks, and an interval of 3 seconds or more smooths those batches. |
 
-Leave `read-mode` at its default, `head`. The plugin captures each block as nodeos applies it, holds it through forks in the buffer, and writes it once it is irreversible. Core storage holds irreversible history only.
+Leave `read-mode` at its default, `head`. The plugin captures each block as nodeos applies it, holds it through forks in the buffer, and writes it once it is irreversible. Core storage holds irreversible history only. During a replay, nodeos makes each block irreversible as it applies it, so the plugin keeps blocks in memory until the next commit and writes any it still holds to the buffer when nodeos stops, fails or goes live.
 
 Replay optimizations stay on unless nodeos runs with `--disable-replay-opts`, and replayed blocks produce the same traces either way.
 
@@ -112,11 +112,11 @@ The plugin adds two HTTP endpoints to nodeos:
 | Metric | Meaning |
 |--------|---------|
 | `roborovski_writer_notified_block` | Last block nodeos reported irreversible to the plugin. |
-| `roborovski_writer_prepared_block` | Last block written to the buffer. |
+| `roborovski_writer_prepared_block` | Last block prepared for core storage. |
 | `roborovski_writer_committed_block` | Last block readers may see. |
 | `roborovski_writer_notify_to_commit_seconds` | Time from the irreversible notification to the commit, for the last commit. |
 | `roborovski_writer_fsync_seconds` | Time spent syncing files in the last commit. |
-| `roborovski_writer_pending_blocks`, `roborovski_writer_pending_bytes` | Blocks and bytes in the buffer above the committed block. |
+| `roborovski_writer_pending_blocks`, `roborovski_writer_pending_bytes` | Blocks and bytes above the committed block, in the buffer or held in memory during a replay. |
 | `roborovski_writer_failures_total` | Writer failures since nodeos started. |
 | `roborovski_writer_disk_free_bytes{filesystem="core"\|"abi"\|"buffer"}` | Free space on each filesystem. |
 

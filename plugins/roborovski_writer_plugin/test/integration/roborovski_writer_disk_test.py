@@ -238,7 +238,11 @@ def lowSpace(prodNode, disk, phase):
         while REPLAY in writer.cmd:
             writer.cmd.remove(REPLAY)
         assert code is not None, f"{what}: nodeos kept running"
-        assert "Roborovski writer started live" not in latestStderr(writer), f"{what}: the replay finished first"
+        if disk is bufDisk:
+            # A replay holds its blocks in memory, so the buffer reserve trips at the first live block.
+            assert "Roborovski writer started live" in latestStderr(writer), f"{what}: the replay did not finish"
+        else:
+            assert "Roborovski writer started live" not in latestStderr(writer), f"{what}: the replay finished first"
     assert "MiB reserve" in latestStderr(writer), f"{what}: the failure does not name the reserve"
     Print(f"{what}: nodeos stopped on the reserve")
     disk.clear()

@@ -134,7 +134,9 @@ struct roborovski_writer_plugin_impl {
    std::unique_ptr<roborovski_writer::store> out;
    std::unique_ptr<writer_lock>              buffer_lock;
    std::unique_ptr<buffer_log>               buffer;
-   ZSTD_CCtx*                                zstd_ctx = nullptr;
+   std::multimap<uint32_t, prepared_block>   held;
+   uint64_t                                  held_bytes = 0;
+   ZSTD_CCtx*                                zstd_ctx   = nullptr;
 
    bool     live           = false;
    bool     failed         = false;
@@ -160,6 +162,14 @@ struct roborovski_writer_plugin_impl {
    std::chrono::steady_clock::time_point perf_start;
 
    ~roborovski_writer_plugin_impl() {
+      // A replay stopped before plugin_startup never reaches plugin_shutdown.
+      if (!held.empty()) {
+         try {
+            spill();
+         } catch (const std::exception& e) {
+            fc_elog(_roborovski_writer_log, "Roborovski writer failed to buffer its held blocks: ${e}", ("e", e.what()));
+         }
+      }
       if (zstd_ctx)
          ZSTD_freeCCtx(zstd_ctx);
    }
@@ -180,6 +190,8 @@ struct roborovski_writer_plugin_impl {
    void     verify_committed(uint32_t block_num, const block_id_type& id);
    void     commit();
    void     check_headroom();
+   void     spill();
+   uint64_t pending_bytes() const { return buffer->disk_bytes() + held_bytes; }
    void     update_first_block();
    uint32_t committed_head() const { return out->committed().head; }
       void     log_progress();
@@ -206,6 +218,11 @@ void roborovski_writer_plugin_impl::guarded(const char* where, F&& f) {
    failed = true;
    metrics.failures_total++;
    fc_elog(_roborovski_writer_log, "Roborovski writer failed in ${w}: ${e}", ("w", where)("e", reason));
+   try {
+      spill();
+   } catch (const std::exception& e) {
+      fc_elog(_roborovski_writer_log, "Roborovski writer failed to buffer its held blocks: ${e}", ("e", e.what()));
+   }
    app().quit();
    EOS_THROW(chain::controller_emit_signal_exception, "Roborovski writer cannot continue: ${e}", ("e", reason));
 }
@@ -308,10 +325,16 @@ void roborovski_writer_plugin_impl::plugin_startup() {
    try {
       catch_up();
       commit();
+      spill();
    } catch (const std::exception& e) {
       failed = true;
       metrics.failures_total++;
       fc_elog(_roborovski_writer_log, "Roborovski writer failed at startup: ${e}", ("e", e.what()));
+      try {
+         spill();
+      } catch (const std::exception& se) {
+         fc_elog(_roborovski_writer_log, "Roborovski writer failed to buffer its held blocks: ${e}", ("e", se.what()));
+      }
       throw;
    }
    live = true;
@@ -328,6 +351,7 @@ void roborovski_writer_plugin_impl::plugin_shutdown() {
    try {
       if (!failed)
          commit();
+      spill();
       fc_ilog(_roborovski_writer_log, "Roborovski writer stopped at committed block ${b}", ("b", committed_head()));
    } catch (const std::exception& e) {
       fc_elog(_roborovski_writer_log, "Roborovski writer failed its shutdown commit: ${e}", ("e", e.what()));
@@ -357,6 +381,17 @@ void roborovski_writer_plugin_impl::check_headroom() {
    check(core_dir, metrics.free_core, "core storage");
    check(abi_dir, metrics.free_abi, "ABI cache");
    check(buffer_dir, metrics.free_buffer, "buffer");
+}
+
+void roborovski_writer_plugin_impl::spill() {
+   if (held.empty())
+      return;
+   const size_t n = held.size();
+   for (const auto& [num, p] : held)
+      buffer->append(p, true);
+   held.clear();
+   held_bytes = 0;
+   fc_ilog(_roborovski_writer_log, "Buffered ${n} held blocks above committed block ${b}", ("n", n)("b", committed_head()));
 }
 
 void roborovski_writer_plugin_impl::catch_up() {
@@ -473,15 +508,20 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
 
    if (live || ++accepted_unchecked >= REPLAY_COMMIT_BLOCKS)
       check_headroom();
-   if (buffer->disk_bytes() + p.compressed.size() > buffer_limit_bytes)
-      throw io_exception("the buffer holds " + std::to_string(buffer->disk_bytes() / MIB) +
+   if (pending_bytes() + p.compressed.size() > buffer_limit_bytes)
+      throw io_exception("the buffer holds " + std::to_string(pending_bytes() / MIB) +
                          " MiB awaiting irreversibility, above the " + std::to_string(buffer_limit_bytes / MIB) +
                          " MiB bound; nodeos has not advanced finality past block " + std::to_string(committed_head()));
-   buffer->append(p, live);
-   fault_point("buffer_synced", block_num);
+   if (live) {
+      buffer->append(p, true);
+      fault_point("buffer_synced", block_num);
+   } else {
+      held_bytes += p.compressed.size();
+      held.emplace(block_num, std::move(p));
+   }
 
    metrics.prepared_block = block_num;
-   metrics.pending_bytes  = buffer->disk_bytes();
+   metrics.pending_bytes  = pending_bytes();
    const size_t pending   = block_num > committed_head() ? block_num - committed_head() : 0;
    metrics.pending_blocks = pending;
    if (pending >= PENDING_WARN_HEIGHTS && pending >= warned_pending + PENDING_WARN_HEIGHTS / 4) {
@@ -544,22 +584,29 @@ void roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_t
                                       " but nodeos made block " + std::to_string(block_num) +
                                       " irreversible; blocks " + block_range(first_block, block_num - 1) +
                                       " are missing, restore from the snapshot the ABI cache was seeded from");
-   auto ref = buffer->find(block_num, id);
-   if (!ref)
-      throw data_corruption_exception("irreversible block " + std::to_string(block_num) + " " + id.str() +
-                                      " is in neither committed storage nor the buffer; restore from a snapshot at "
-                                      "or below block " + std::to_string(committed_head()) + " and replay");
-   if (head > 0 && to_hash(ref->parent) != out->written_head_id())
+   std::optional<prepared_block> block;
+   auto [lo, hi] = held.equal_range(block_num);
+   for (auto it = lo; it != hi; ++it)
+      if (it->second.id == id)
+         block = it->second;
+   if (!block) {
+      auto ref = buffer->find(block_num, id);
+      if (!ref)
+         throw data_corruption_exception("irreversible block " + std::to_string(block_num) + " " + id.str() +
+                                         " is in neither committed storage nor the buffer; restore from a snapshot "
+                                         "at or below block " + std::to_string(committed_head()) + " and replay");
+      block = buffer->read(block_num, *ref);
+   }
+   if (head > 0 && to_hash(block->parent) != out->written_head_id())
       throw data_corruption_exception("buffered block " + std::to_string(block_num) +
                                       " does not descend from block " + std::to_string(head) + " " +
                                       hex(out->written_head_id().data(), 32));
-   const auto block = buffer->read(block_num, *ref);
-   out->append(block);
+   out->append(*block);
 
    perf_published.blocks += 1;
-   perf_published.actions += block.action_count;
-   perf_published.bytes += block.raw_size;
-   perf_published.glob = std::max(perf_published.glob, block.glob_max);
+   perf_published.actions += block->action_count;
+   perf_published.bytes += block->raw_size;
+   perf_published.glob = std::max(perf_published.glob, block->glob_max);
 }
 
 void roborovski_writer_plugin_impl::commit() {
@@ -590,10 +637,13 @@ void roborovski_writer_plugin_impl::commit() {
    }
    notified_at.erase(notified_at.begin(), notified_at.upper_bound(m.head));
 
+   for (auto it = held.begin(); it != held.end() && it->first <= m.head; it = held.erase(it))
+      held_bytes -= it->second.compressed.size();
    if (buffer->discard_through(m.head) > 0)
       fault_point("segment_reclaimed", m.head);
-   metrics.pending_bytes  = buffer->disk_bytes();
-   metrics.pending_blocks = buffer->highest() > m.head ? buffer->highest() - m.head : 0;
+   const uint32_t highest = std::max(buffer->highest(), held.empty() ? 0u : held.rbegin()->first);
+   metrics.pending_bytes  = pending_bytes();
+   metrics.pending_blocks = highest > m.head ? highest - m.head : 0;
 }
 
 void roborovski_writer_plugin_impl::log_progress() {
