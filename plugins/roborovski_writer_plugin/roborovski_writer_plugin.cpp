@@ -1,6 +1,7 @@
 #include <eosio/roborovski_writer_plugin/abi_json.hpp>
 #include <eosio/roborovski_writer_plugin/block_builder.hpp>
 #include <eosio/roborovski_writer_plugin/buffer_log.hpp>
+#include <eosio/roborovski_writer_plugin/compressor.hpp>
 #include <eosio/roborovski_writer_plugin/fault.hpp>
 #include <eosio/roborovski_writer_plugin/progress.hpp>
 #include <eosio/roborovski_writer_plugin/roborovski_writer_plugin.hpp>
@@ -137,6 +138,8 @@ struct roborovski_writer_plugin_impl {
    std::multimap<uint32_t, prepared_block>   held;
    uint64_t                                  held_bytes = 0;
    ZSTD_CCtx*                                zstd_ctx   = nullptr;
+   std::unique_ptr<compressor>               replay_compressor;
+   std::vector<std::pair<uint32_t, block_id_type>> unpublished;
 
    bool     live           = false;
    bool     failed         = false;
@@ -166,6 +169,7 @@ struct roborovski_writer_plugin_impl {
    ~roborovski_writer_plugin_impl() {
       // A replay stopped before plugin_startup never reaches plugin_shutdown.
       stop();
+      replay_compressor.reset();
       if (zstd_ctx)
          ZSTD_freeCCtx(zstd_ctx);
    }
@@ -188,6 +192,9 @@ struct roborovski_writer_plugin_impl {
    void     commit();
    void     check_headroom();
    void     spill();
+   void     finish_compression();
+   void     publish_unpublished();
+   uint32_t queued_head() const { return unpublished.empty() ? out->written_head() : unpublished.back().first; }
    uint64_t pending_bytes() const { return buffer->disk_bytes() + held_bytes; }
    void     update_first_block();
    uint32_t committed_head() const { return out->committed().head; }
@@ -261,6 +268,7 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
 
    zstd_ctx = ZSTD_createCCtx();
    EOS_ASSERT(zstd_ctx, chain::plugin_config_exception, "Roborovski writer cannot create a zstd context");
+   replay_compressor = std::make_unique<compressor>();
 
    const auto& scan = buffer->scan_report();
    fc_ilog(_roborovski_writer_log,
@@ -386,7 +394,24 @@ void roborovski_writer_plugin_impl::check_headroom() {
    check(buffer_dir, metrics.free_buffer, "buffer");
 }
 
+void roborovski_writer_plugin_impl::finish_compression() {
+   for (auto* p : replay_compressor->wait())
+      held_bytes = held_bytes - ZSTD_compressBound(p->raw_size) + p->compressed.size();
+}
+
+void roborovski_writer_plugin_impl::publish_unpublished() {
+   if (unpublished.empty())
+      return;
+   finish_compression();
+   auto queued = std::move(unpublished);
+   unpublished.clear();
+   for (const auto& [num, id] : queued)
+      publish(num, id);
+}
+
 void roborovski_writer_plugin_impl::spill() {
+   unpublished.clear();
+   finish_compression();
    if (held.empty())
       return;
    const size_t n = held.size();
@@ -481,7 +506,7 @@ void roborovski_writer_plugin_impl::seed_abi_cache() {
 void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& block, const block_id_type& id) {
    catch_up();
    const uint32_t block_num = block->block_num();
-   if (block_num <= out->written_head() || block_num < first_block || needs_seed) {
+   if (block_num <= queued_head() || block_num < first_block || needs_seed) {
       cached_traces.clear();
       onblock_trace.reset();
       return;
@@ -500,7 +525,7 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
    p.action_count = built.action_count;
    p.raw_size     = built.blob.size();
    p.abis         = std::move(built.abis);
-   {
+   if (live) {
       std::vector<char> c(ZSTD_compressBound(built.blob.size()));
       size_t n = ZSTD_compressCCtx(zstd_ctx, c.data(), c.size(), built.blob.data(), built.blob.size(), ZSTD_LEVEL);
       if (ZSTD_isError(n))
@@ -511,7 +536,8 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
 
    if (live || ++accepted_unchecked >= REPLAY_COMMIT_BLOCKS)
       check_headroom();
-   if (pending_bytes() + p.compressed.size() > buffer_limit_bytes)
+   const uint64_t size = live ? p.compressed.size() : ZSTD_compressBound(p.raw_size);
+   if (pending_bytes() + size > buffer_limit_bytes)
       throw io_exception("the buffer holds " + std::to_string(pending_bytes() / MIB) +
                          " MiB awaiting irreversibility, above the " + std::to_string(buffer_limit_bytes / MIB) +
                          " MiB bound; nodeos has not advanced finality past block " + std::to_string(committed_head()));
@@ -519,8 +545,9 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
       buffer->append(p, true);
       fault_point("buffer_synced", block_num);
    } else {
-      held_bytes += p.compressed.size();
-      held.emplace(block_num, std::move(p));
+      held_bytes += size;
+      auto it = held.emplace(block_num, std::move(p));
+      replay_compressor->add(it->second, std::move(built.blob));
    }
 
    metrics.prepared_block = block_num;
@@ -543,12 +570,16 @@ void roborovski_writer_plugin_impl::on_irreversible_block(const signed_block_ptr
 
    if (block_num < first_block)
       return;
-   if (block_num <= out->written_head()) {
+   if (block_num <= queued_head()) {
+      publish_unpublished();
       verify_committed(block_num, id);
       return;
    }
    notified_at[block_num] = now_us();
-   publish(block_num, id);
+   if (live)
+      publish(block_num, id);
+   else
+      unpublished.emplace_back(block_num, id);
    if (log_interval_s > 0)
       perf_published.transactions += stored_transaction_count(*block);
    if (live || ++since_commit >= REPLAY_COMMIT_BLOCKS)
@@ -613,6 +644,8 @@ void roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_t
 }
 
 void roborovski_writer_plugin_impl::commit() {
+   publish_unpublished();
+   finish_compression();
    const uint32_t before = committed_head();
    check_headroom();
    if (!out->commit())

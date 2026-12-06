@@ -10,6 +10,7 @@ add_library( roborovski_writer_plugin
              buffer_log.cpp
              fault.cpp
              progress.cpp
+             compressor.cpp
              store.cpp
              ${HEADERS} )
 
