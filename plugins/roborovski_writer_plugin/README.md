@@ -80,7 +80,7 @@ Core storage uses 10,000-block slices. On an existing store with any other slice
 
 ### Storage placement
 
-The headroom check runs at startup, during replay and on every block, separately for each of the three directories, so placing them on different filesystems is supported. When the free space on any of them falls below `roborovski-writer-headroom-mb`, nodeos stops with a message that names the filesystem and its free space. Free space on that filesystem, then start nodeos again; no history is lost.
+The headroom check runs at startup, on every block once nodeos is live, and at least every 1,000 blocks during replay, separately for each of the three directories, so placing them on different filesystems is supported. When the free space on any of them falls below `roborovski-writer-headroom-mb`, nodeos stops with a message that names the filesystem and its free space. Free space on that filesystem, then start nodeos again; no history is lost.
 
 The buffer grows while nodeos waits for finality. If finality stalls long enough for the buffer to pass `roborovski-writer-buffer-limit-mb`, nodeos stops with a message naming the last committed block. Start it again once the network finalizes blocks.
 

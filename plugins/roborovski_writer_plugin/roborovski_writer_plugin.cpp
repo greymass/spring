@@ -118,6 +118,7 @@ struct roborovski_writer_plugin_impl {
    std::filesystem::path abi_dir;
    std::filesystem::path buffer_dir;
    uint64_t              headroom_bytes     = 0;
+   uint32_t              accepted_unchecked = 0;
    uint64_t              buffer_limit_bytes = 0;
    uint32_t              log_interval_s     = 0;
    uint32_t              replay_target      = 0;
@@ -344,6 +345,7 @@ void roborovski_writer_plugin_impl::update_first_block() {
 }
 
 void roborovski_writer_plugin_impl::check_headroom() {
+   accepted_unchecked = 0;
    auto check = [&](const std::filesystem::path& dir, std::atomic<uint64_t>& gauge, const char* name) {
       const uint64_t free = free_bytes(dir);
       gauge               = free;
@@ -469,7 +471,8 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
       p.compressed = std::move(c);
    }
 
-   check_headroom();
+   if (live || ++accepted_unchecked >= REPLAY_COMMIT_BLOCKS)
+      check_headroom();
    if (buffer->disk_bytes() + p.compressed.size() > buffer_limit_bytes)
       throw io_exception("the buffer holds " + std::to_string(buffer->disk_bytes() / MIB) +
                          " MiB awaiting irreversibility, above the " + std::to_string(buffer_limit_bytes / MIB) +
