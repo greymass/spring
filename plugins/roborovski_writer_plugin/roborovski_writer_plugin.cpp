@@ -259,9 +259,6 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
    update_first_block();
    metrics.committed_block = committed_head();
 
-   chain.set_disable_replay_opts(true);
-   fc_ilog(_roborovski_writer_log, "Roborovski writer disables replay optimizations so every block emits its traces");
-
    if (auto resmon = app().find_plugin<resource_monitor_plugin>()) {
       resmon->monitor_directory(core_dir);
       resmon->monitor_directory(abi_dir);

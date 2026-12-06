@@ -74,7 +74,7 @@ roborovski-writer-abi-dir = /data/roborovski/core/abis
 
 Leave `read-mode` at its default, `head`. The plugin captures each block as nodeos applies it, holds it through forks in the buffer, and writes it once it is irreversible. Core storage holds irreversible history only.
 
-The plugin turns off nodeos's replay optimizations so that every replayed block produces the traces the plugin records. Replay with the plugin runs slower than a plain nodeos replay for that reason.
+Replay optimizations stay on unless nodeos runs with `--disable-replay-opts`, and replayed blocks produce the same traces either way.
 
 Core storage uses 10,000-block slices. On an existing store with any other slice size the plugin refuses to start before it writes anything.
 
