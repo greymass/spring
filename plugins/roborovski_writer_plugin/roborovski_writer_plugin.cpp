@@ -119,7 +119,8 @@ struct roborovski_writer_plugin_impl {
    std::filesystem::path abi_dir;
    std::filesystem::path buffer_dir;
    uint64_t              headroom_bytes     = 0;
-   uint32_t              accepted_unchecked = 0;
+   uint32_t              unchecked_blocks   = 0;
+   uint32_t              unsafe_block       = 0;
    uint64_t              buffer_limit_bytes = 0;
    uint32_t              log_interval_s     = 0;
    uint32_t              replay_target      = 0;
@@ -191,6 +192,9 @@ struct roborovski_writer_plugin_impl {
    void     verify_committed(uint32_t block_num, const block_id_type& id);
    void     commit();
    void     check_headroom();
+   std::filesystem::path replay_abort_path() const { return buffer_dir / "replay-abort"; }
+   void     record_replay_abort(const std::string& reason);
+   void     clear_replay_abort(const variables_map& options);
    void     spill();
    void     finish_compression();
    void     publish_unpublished();
@@ -222,6 +226,13 @@ void roborovski_writer_plugin_impl::guarded(const char* where, F&& f) {
    failed = true;
    metrics.failures_total++;
    fc_elog(_roborovski_writer_log, "Roborovski writer failed in ${w}: ${e}", ("w", where)("e", reason));
+   if (unsafe_block) {
+      try {
+         record_replay_abort(reason);
+      } catch (const std::exception& e) {
+         fc_elog(_roborovski_writer_log, "Roborovski writer failed to record the replay abort: ${e}", ("e", e.what()));
+      }
+   }
    try {
       spill();
    } catch (const std::exception& e) {
@@ -259,6 +270,7 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
       buffer_lock = std::make_unique<writer_lock>(buffer_dir);
       buffer      = std::make_unique<buffer_log>(buffer_dir, out->core_binding().core_uuid, out->committed().epoch);
       buffer->discard_through(committed_head());
+      clear_replay_abort(options);
       check_headroom();
    } catch (const fc::exception&) {
       throw;
@@ -301,7 +313,11 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
    }));
    accepted_block_connection.emplace(chain.accepted_block().connect([this](const block_signal_params& t) {
       const auto& [block, id] = t;
+      // A revision below the block means nodeos opened no undo session for it, so a failure cannot roll it back.
+      const auto revision = chain_plug->chain().db().revision();
+      unsafe_block        = revision < static_cast<int64_t>(block->block_num()) ? block->block_num() : 0;
       guarded("accepted block", [&] { on_accepted_block(block, id); });
+      unsafe_block = 0;
    }));
    irreversible_block_connection.emplace(chain.irreversible_block().connect([this](const block_signal_params& t) {
       const auto& [block, id] = t;
@@ -380,7 +396,7 @@ void roborovski_writer_plugin_impl::update_first_block() {
 }
 
 void roborovski_writer_plugin_impl::check_headroom() {
-   accepted_unchecked = 0;
+   unchecked_blocks = 0;
    auto check = [&](const std::filesystem::path& dir, std::atomic<uint64_t>& gauge, const char* name) {
       const uint64_t free = free_bytes(dir);
       gauge               = free;
@@ -392,6 +408,34 @@ void roborovski_writer_plugin_impl::check_headroom() {
    check(core_dir, metrics.free_core, "core storage");
    check(abi_dir, metrics.free_abi, "ABI cache");
    check(buffer_dir, metrics.free_buffer, "buffer");
+}
+
+void roborovski_writer_plugin_impl::record_replay_abort(const std::string& reason) {
+   const std::string note = "block " + std::to_string(unsafe_block) + ": " + reason;
+   write_file_atomic_durable(replay_abort_path(), std::vector<char>(note.begin(), note.end()));
+   fc_elog(_roborovski_writer_log,
+           "nodeos applied block ${b} without an undo session, so its state changes stay in chain state; nodeos "
+           "will not start with the writer until chain state is rebuilt",
+           ("b", unsafe_block));
+}
+
+void roborovski_writer_plugin_impl::clear_replay_abort(const variables_map& options) {
+   const auto path = replay_abort_path();
+   if (!std::filesystem::exists(path))
+      return;
+   const auto        bytes = read_file(path);
+   const std::string note(bytes.begin(), bytes.end());
+   const bool rebuilt = options.at("replay-blockchain").as<bool>() || options.at("hard-replay-blockchain").as<bool>() ||
+                        options.at("delete-all-blocks").as<bool>() || options.count("snapshot");
+   EOS_ASSERT(rebuilt, chain::plugin_config_exception,
+              "Roborovski writer failed during a replay in a block nodeos applied without an undo session (${n}); "
+              "chain state keeps that block's changes and starting again would apply it twice. Rebuild chain state "
+              "by starting nodeos with --replay-blockchain, --hard-replay-blockchain or --snapshot at or below "
+              "committed block ${h}, and the plugin removes ${p}",
+              ("n", note)("h", committed_head())("p", path.string()));
+   std::filesystem::remove(path);
+   sync_dir(buffer_dir);
+   fc_ilog(_roborovski_writer_log, "nodeos is rebuilding chain state; removed ${p} (${n})", ("p", path.string())("n", note));
 }
 
 void roborovski_writer_plugin_impl::finish_compression() {
@@ -468,6 +512,11 @@ void roborovski_writer_plugin_impl::on_applied_transaction(const transaction_tra
 
 void roborovski_writer_plugin_impl::on_block_start(uint32_t block_num) {
    catch_up();
+   if (!live) {
+      fault_point("replay_block_started", block_num);
+      if (++unchecked_blocks >= REPLAY_COMMIT_BLOCKS)
+         check_headroom();
+   }
    if (needs_seed)
       seed_abi_cache();
    cached_traces.clear();
@@ -512,6 +561,8 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
       return;
    }
 
+   if (!live)
+      fault_point("replay_block_accepted", block_num);
    auto built = build_block(*block, id, onblock_trace, cached_traces);
    cached_traces.clear();
    onblock_trace.reset();
@@ -534,7 +585,7 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
       p.compressed = std::move(c);
    }
 
-   if (live || ++accepted_unchecked >= REPLAY_COMMIT_BLOCKS)
+   if (live)
       check_headroom();
    const uint64_t size = live ? p.compressed.size() : ZSTD_compressBound(p.raw_size);
    if (pending_bytes() + size > buffer_limit_bytes)

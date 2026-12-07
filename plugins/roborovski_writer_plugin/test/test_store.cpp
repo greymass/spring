@@ -503,6 +503,12 @@ BOOST_AUTO_TEST_CASE(fault_specs_parse) {
    spec = parse_fault_spec("buffer_synced:kill");
    BOOST_REQUIRE(spec);
    BOOST_TEST(!spec->pause);
+   BOOST_TEST(!spec->fail);
+   spec = parse_fault_spec("replay_block_accepted:fail:42");
+   BOOST_REQUIRE(spec);
+   BOOST_TEST(spec->fail);
+   BOOST_TEST(!spec->pause);
+   BOOST_TEST(spec->min_block == 42u);
    BOOST_TEST(!parse_fault_spec(""));
    BOOST_CHECK_THROW(parse_fault_spec("nowhere:kill"), writer_exception);
    BOOST_CHECK_THROW(parse_fault_spec("core_synced:explode"), writer_exception);

@@ -8,10 +8,11 @@
 
 namespace eosio::roborovski_writer {
 
-// ROBOROVSKI_WRITER_FAULT=<point>:<kill|pause>[:<block>] stops the writer at a persistence boundary for the fault gates.
+// ROBOROVSKI_WRITER_FAULT=<point>:<kill|pause|fail>[:<block>] stops the writer at a persistence boundary for the fault gates.
 struct fault_spec {
    std::string point;
    bool        pause     = false;
+   bool        fail      = false;
    uint32_t    min_block = 0;
 };
 

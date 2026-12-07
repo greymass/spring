@@ -128,6 +128,8 @@ When the writer cannot write safely, it stops nodeos instead of skipping a block
 
 A failure while nodeos runs ends nodeos through Spring's controller-fatal path, which exits with status 0. Supervise the service on its log or on `roborovski_writer_committed_block`, because a supervisor that restarts only on a non-zero exit leaves it stopped. A failure during startup exits with a non-zero status.
 
+A replay applies each block without an undo session unless nodeos runs with `--disable-replay-opts`, so nodeos cannot roll back a replayed block once its state has changed. The plugin checks disk headroom before each replayed block changes any state, so a full disk during a replay stops nodeos where it can resume. If the writer fails later in a replayed block, the plugin records the block in `replay-abort` in the buffer directory, and nodeos refuses to start with the plugin until chain state is rebuilt. Start nodeos with `--replay-blockchain`, `--hard-replay-blockchain` or `--snapshot` at or below the committed block, and the plugin removes the record.
+
 After a crash or a power loss, start nodeos again. The plugin removes anything past the last commit, restores blocks from its buffer, and continues. A nodeos that was killed needs `--replay-blockchain` or a snapshot to start, as without the plugin; the plugin checks each block nodeos replays below its committed head against core storage and skips it.
 
 When the writer finds a gap or a mismatch it cannot resolve, it names the blocks and the next step. Two messages operators may meet:
