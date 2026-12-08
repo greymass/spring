@@ -86,6 +86,14 @@ The buffer grows while nodeos waits for finality. If finality stalls long enough
 
 The resource monitor plugin, when loaded, also watches all three directories.
 
+### Replay speed
+
+Set the CPU frequency governor to `performance` for a replay with the plugin. Under `schedutil`, the thread that applies blocks ran at about half its clock on an AMD EPYC 75F3, and a Jungle4 replay of 5,000,000 blocks took 41% less time under `performance`. The setting applies to every core until the host restarts or it is changed back:
+
+```
+echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+```
+
 ## Start a new store
 
 A new store needs no preparation beyond an empty or missing core storage directory.
