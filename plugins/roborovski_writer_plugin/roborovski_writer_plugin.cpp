@@ -36,7 +36,8 @@ fc::logger        _roborovski_writer_log;
 const std::string logger_perf_name("roborovski_writer_perf");
 fc::logger        _roborovski_writer_perf_log;
 
-constexpr uint32_t REPLAY_COMMIT_BLOCKS = 1000;
+constexpr uint32_t REPLAY_COMMIT_BLOCKS   = 10000;
+constexpr uint32_t REPLAY_HEADROOM_BLOCKS = 1000;
 constexpr size_t   PENDING_WARN_HEIGHTS = 7200;
 constexpr size_t   RECENT_RING_SIZE     = 1000;
 constexpr uint64_t MIB                  = 1024ull * 1024ull;
@@ -515,7 +516,7 @@ void roborovski_writer_plugin_impl::on_block_start(uint32_t block_num) {
    catch_up();
    if (!live) {
       fault_point("replay_block_started", block_num);
-      if (++unchecked_blocks >= REPLAY_COMMIT_BLOCKS)
+      if (++unchecked_blocks >= REPLAY_HEADROOM_BLOCKS)
          check_headroom();
    }
    if (needs_seed)
