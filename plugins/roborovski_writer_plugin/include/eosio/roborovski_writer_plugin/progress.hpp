@@ -14,6 +14,7 @@ struct progress_sample {
    uint32_t target       = 0;
    double   elapsed_s    = 0;
    double   writer_s     = 0;
+   double   commit_s     = 0;
    uint64_t blocks       = 0;
    uint64_t actions      = 0;
    uint64_t transactions = 0;
@@ -21,7 +22,7 @@ struct progress_sample {
    uint64_t glob         = 0;
 };
 
-// Same fields and order as coreindex's trace sync line, with the writer's own time in place of its worker rate.
+// Same fields and order as coreindex's trace sync line, with the writer's own time in place of its worker rate and its commit time last.
 std::string format_progress(const progress_sample& s);
 
 // Transactions the block builder records: onblock plus every executed or soft failed receipt.

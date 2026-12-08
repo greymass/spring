@@ -44,9 +44,9 @@ std::string format_progress(const progress_sample& s) {
    char tail[256];
    std::snprintf(tail, sizeof(tail),
                  "\t%" PRId64 " BPS | %s (%.0f B/blk) | %.1f acts/blk, %.1f txns/blk | glob: %" PRIu64
-                 " | writer: %.0f of %.0f ms",
+                 " | writer: %.0f of %.0f ms | commit: %.0f ms",
                  bps, format_bytes(s.bytes).c_str(), per_bytes, per_actions, per_trxs, s.glob, s.writer_s * 1000,
-                 s.elapsed_s * 1000);
+                 s.elapsed_s * 1000, s.commit_s * 1000);
    return std::string(head) + tail;
 }
 

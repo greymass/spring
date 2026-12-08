@@ -165,6 +165,7 @@ struct roborovski_writer_plugin_impl {
    perf_counts                           perf_published;
    perf_counts                           perf_committed;
    std::chrono::steady_clock::duration   perf_writer_time{};
+   std::chrono::steady_clock::duration   perf_commit_time{};
    std::chrono::steady_clock::time_point perf_start;
 
    ~roborovski_writer_plugin_impl() {
@@ -699,7 +700,10 @@ void roborovski_writer_plugin_impl::commit() {
    finish_compression();
    const uint32_t before = committed_head();
    check_headroom();
-   if (!out->commit())
+   const auto committing = std::chrono::steady_clock::now();
+   const bool committed  = out->commit();
+   perf_commit_time += std::chrono::steady_clock::now() - committing;
+   if (!committed)
       return;
    since_commit            = 0;
    perf_committed.blocks += perf_published.blocks;
@@ -742,6 +746,7 @@ void roborovski_writer_plugin_impl::log_progress() {
    s.target       = std::max(live ? metrics.notified_block.load() : replay_target, head);
    s.elapsed_s    = secs;
    s.writer_s     = std::chrono::duration<double>(perf_writer_time).count();
+   s.commit_s     = std::chrono::duration<double>(perf_commit_time).count();
    s.blocks       = perf_committed.blocks;
    s.actions      = perf_committed.actions;
    s.transactions = perf_committed.transactions;
@@ -750,6 +755,7 @@ void roborovski_writer_plugin_impl::log_progress() {
    fc_ilog(_roborovski_writer_perf_log, "${line}", ("line", format_progress(s)));
    perf_committed   = {.glob = perf_committed.glob};
    perf_writer_time = {};
+   perf_commit_time = {};
    perf_start       = now;
 }
 
