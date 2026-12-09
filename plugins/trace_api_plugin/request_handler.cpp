@@ -16,7 +16,7 @@ namespace {
       result.reserve(authorizations.size());
       for ( const auto& a: authorizations) {
          result.emplace_back(fc::mutable_variant_object()
-            ("account", a.account.to_string())
+            ("actor", a.account.to_string())
             ("permission", a.permission.to_string())
          );
       }
@@ -40,11 +40,24 @@ namespace {
          auto action_variant = fc::mutable_variant_object();
 
          action_variant("global_sequence", a.global_sequence)
+               ("action_ordinal", a.action_ordinal)
+               ("creator_action_ordinal", a.creator_action_ordinal)
+               ("closest_unnotified_ancestor_action_ordinal", a.closest_unnotified_ancestor_action_ordinal)
+               ("receipt_receiver", a.receipt_receiver.to_string())
+               ("global_sequence", a.global_sequence)
+               ("recv_sequence", a.recv_sequence)
+               ("auth_sequence", a.auth_sequence)
+               ("code_sequence", a.code_sequence)
+               ("abi_sequence", a.abi_sequence)
                ("receiver", a.receiver.to_string())
                ("account", a.account.to_string())
-               ("action", a.action.to_string())
+               ("name", a.action.to_string())
                ("authorization", process_authorizations(a.authorization))
-               ("data", fc::to_hex(a.data.data(), a.data.size()));
+               ("data", fc::to_hex(a.data.data(), a.data.size()))
+               ("context_free", a.context_free)
+               ("elapsed", a.elapsed)
+               ("account_ram_deltas", a.account_ram_deltas)
+               ;
 
          if constexpr(std::is_same_v<ActionTrace, action_trace_v0>){
             auto [params, return_data] = data_handler(a);
