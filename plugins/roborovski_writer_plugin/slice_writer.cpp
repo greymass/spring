@@ -339,24 +339,37 @@ void slice_writer::append_compressed(uint32_t block_num, const std::vector<char>
 }
 
 slice_bounds slice_writer::sync() {
+   const auto plan = stage_sync();
+   run_slice_sync(plan);
+   return plan.tail;
+}
+
+slice_sync_plan slice_writer::stage_sync() {
+   slice_sync_plan plan;
    if (has_active) {
       data_log->flush();
-      sync_fd(data_log->fileno(), (active_dir / "data.log").string());
       write_index();
    }
-   for (const auto& dir : unsynced_dirs) {
+   plan.dirs.assign(unsynced_dirs.begin(), unsynced_dirs.end());
+   unsynced_dirs.clear();
+   if (root_changed) {
+      plan.root    = base_dir;
+      root_changed = false;
+   }
+   plan.tail = tail;
+   return plan;
+}
+
+void run_slice_sync(const slice_sync_plan& plan) {
+   for (const auto& dir : plan.dirs) {
       for (const char* name : {"data.log", "blocks.index"}) {
          if (std::filesystem::exists(dir / name))
             sync_file(dir / name);
       }
       sync_dir(dir);
    }
-   unsynced_dirs.clear();
-   if (root_changed) {
-      sync_dir(base_dir);
-      root_changed = false;
-   }
-   return tail;
+   if (!plan.root.empty())
+      sync_dir(plan.root);
 }
 
 void slice_writer::flush() {

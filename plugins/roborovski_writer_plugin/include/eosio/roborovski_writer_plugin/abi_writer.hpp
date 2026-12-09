@@ -30,6 +30,8 @@ public:
       uint32_t index_len = 0;
    };
    extent sync();
+   extent stage();
+   void   sync_files() const;
 
 private:
    std::filesystem::path dir;

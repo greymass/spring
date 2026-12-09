@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <thread>
 
 using namespace eosio::roborovski_writer;
 namespace fs = std::filesystem;
@@ -268,6 +269,65 @@ BOOST_AUTO_TEST_CASE(restart_truncates_to_the_manifest_and_matches_an_uninterrup
    }
    BOOST_TEST(std::memcmp(read_stored_block_id(core, 10001).data(), make_id(10001).data(), 32) == 0);
    BOOST_TEST(std::memcmp(read_stored_block_id(core, 9990).data(), make_id(9990).data(), 32) == 0);
+}
+
+BOOST_AUTO_TEST_CASE(a_commit_run_on_another_thread_covers_only_what_was_staged) {
+   fc::temp_directory tmp;
+   const fs::path     ref  = tmp.path() / "ref";
+   const fs::path     core = tmp.path() / "core";
+   {
+      store s(ref, ref / "abis", {}, store_log);
+      append_range(s, 9990, 10020);
+      s.commit();
+   }
+   {
+      store s(core, core / "abis", {}, store_log);
+      append_range(s, 9990, 9997);
+      auto        first = s.stage_commit();
+      std::thread t([&] { s.run_commit(first); });
+      append_range(s, 9998, 10012);
+      t.join();
+      BOOST_TEST(s.finish_commit(first));
+      BOOST_TEST(s.committed().head == 9997u);
+      BOOST_TEST(manifest::read(core)->head == 9997u);
+      BOOST_TEST(manifest::parse(bytes_of(published_path(core))).head == 9997u);
+      BOOST_TEST(std::memcmp(s.committed().head_id.data(), make_id(9997).data(), 32) == 0);
+
+      auto second = s.stage_commit();
+      s.run_commit(second);
+      BOOST_TEST(s.finish_commit(second));
+      BOOST_TEST(s.committed().head == 10012u);
+      auto idle = s.stage_commit();
+      BOOST_TEST(!idle.changed);
+      s.run_commit(idle);
+      BOOST_TEST(!s.finish_commit(idle));
+      append_range(s, 10013, 10020);
+      BOOST_TEST(s.commit());
+   }
+   const auto got  = history_files(core);
+   const auto want = history_files(ref);
+   BOOST_REQUIRE(got.size() == want.size());
+   for (const auto& [name, bytes] : want) {
+      BOOST_TEST_CONTEXT(name) { BOOST_TEST((got.at(name) == bytes)); }
+   }
+}
+
+BOOST_AUTO_TEST_CASE(a_restart_after_a_staged_commit_keeps_only_that_commit) {
+   fc::temp_directory tmp;
+   const fs::path     core = tmp.path() / "core";
+   {
+      store s(core, core / "abis", {}, store_log);
+      append_range(s, 9990, 9997);
+      auto        job = s.stage_commit();
+      std::thread t([&] { s.run_commit(job); });
+      append_range(s, 9998, 10012);
+      t.join();
+      s.finish_commit(job);
+   }
+   store s(core, core / "abis", {}, store_log);
+   BOOST_TEST(s.written_head() == 9997u);
+   BOOST_TEST(s.committed().head == 9997u);
+   BOOST_TEST(!fs::exists(core / slice_dir_name(1)));
 }
 
 BOOST_AUTO_TEST_CASE(a_second_writer_is_refused_before_it_changes_anything) {

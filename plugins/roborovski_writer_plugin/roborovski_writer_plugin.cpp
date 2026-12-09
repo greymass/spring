@@ -1,6 +1,7 @@
 #include <eosio/roborovski_writer_plugin/abi_json.hpp>
 #include <eosio/roborovski_writer_plugin/block_builder.hpp>
 #include <eosio/roborovski_writer_plugin/buffer_log.hpp>
+#include <eosio/roborovski_writer_plugin/committer.hpp>
 #include <eosio/roborovski_writer_plugin/compressor.hpp>
 #include <eosio/roborovski_writer_plugin/fault.hpp>
 #include <eosio/roborovski_writer_plugin/progress.hpp>
@@ -141,6 +142,8 @@ struct roborovski_writer_plugin_impl {
    uint64_t                                  held_bytes = 0;
    ZSTD_CCtx*                                zstd_ctx   = nullptr;
    std::unique_ptr<compressor>               replay_compressor;
+   std::unique_ptr<committer>                commit_thread;
+   std::optional<commit_job>                 in_flight;
    std::vector<std::pair<uint32_t, block_id_type>> unpublished;
 
    bool     live           = false;
@@ -165,6 +168,7 @@ struct roborovski_writer_plugin_impl {
    };
    perf_counts                           perf_published;
    perf_counts                           perf_committed;
+   perf_counts                           in_flight_counts;
    std::chrono::steady_clock::duration   perf_writer_time{};
    std::chrono::steady_clock::duration   perf_commit_time{};
    std::chrono::steady_clock::time_point perf_start;
@@ -172,6 +176,7 @@ struct roborovski_writer_plugin_impl {
    ~roborovski_writer_plugin_impl() {
       // A replay stopped before plugin_startup never reaches plugin_shutdown.
       stop();
+      commit_thread.reset();
       replay_compressor.reset();
       if (zstd_ctx)
          ZSTD_freeCCtx(zstd_ctx);
@@ -193,6 +198,10 @@ struct roborovski_writer_plugin_impl {
    void     publish(uint32_t block_num, const block_id_type& id);
    void     verify_committed(uint32_t block_num, const block_id_type& id);
    void     commit();
+   void     start_commit();
+   void     reap(bool block);
+   void     settle();
+   void     adopt_commit(const commit_job& job, const perf_counts& counts);
    void     check_headroom();
    std::filesystem::path replay_abort_path() const { return buffer_dir / "replay-abort"; }
    void     record_replay_abort(const std::string& reason);
@@ -283,6 +292,7 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
    zstd_ctx = ZSTD_createCCtx();
    EOS_ASSERT(zstd_ctx, chain::plugin_config_exception, "Roborovski writer cannot create a zstd context");
    replay_compressor = std::make_unique<compressor>();
+   commit_thread     = std::make_unique<committer>();
 
    const auto& scan = buffer->scan_report();
    fc_ilog(_roborovski_writer_log,
@@ -385,6 +395,7 @@ void roborovski_writer_plugin_impl::stop() {
    } catch (const std::exception& e) {
       fc_elog(_roborovski_writer_log, "Roborovski writer failed its shutdown commit: ${e}", ("e", e.what()));
    }
+   settle();
    try {
       out->close();
    } catch (const std::exception& e) {
@@ -456,6 +467,7 @@ void roborovski_writer_plugin_impl::publish_unpublished() {
 }
 
 void roborovski_writer_plugin_impl::spill() {
+   settle();
    unpublished.clear();
    finish_compression();
    if (held.empty())
@@ -547,6 +559,7 @@ void roborovski_writer_plugin_impl::seed_abi_cache() {
    out->set_abi_floor(head > 1 ? head : 0);
    fault_point("abi_initialized", head);
    check_headroom();
+   reap(true);
    out->commit();
    update_first_block();
    fc_ilog(_roborovski_writer_log,
@@ -618,6 +631,7 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
 
 void roborovski_writer_plugin_impl::on_irreversible_block(const signed_block_ptr& block, const block_id_type& id) {
    catch_up();
+   reap(false);
    const uint32_t block_num = block->block_num();
    metrics.notified_block   = block_num;
 
@@ -635,13 +649,17 @@ void roborovski_writer_plugin_impl::on_irreversible_block(const signed_block_ptr
       unpublished.emplace_back(block_num, id);
    if (log_interval_s > 0)
       perf_published.transactions += stored_transaction_count(*block);
-   if (live || ++since_commit >= REPLAY_COMMIT_BLOCKS)
+   if (live)
       commit();
+   else if (++since_commit >= REPLAY_COMMIT_BLOCKS)
+      start_commit();
    if (log_interval_s > 0 && std::chrono::steady_clock::now() - perf_start >= std::chrono::seconds(log_interval_s))
       log_progress();
 }
 
 void roborovski_writer_plugin_impl::verify_committed(uint32_t block_num, const block_id_type& id) {
+   if (block_num > committed_head())
+      reap(true);
    const auto want = to_hash(id);
    hash_bytes have;
    if (block_num == out->written_head())
@@ -697,22 +715,68 @@ void roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_t
 }
 
 void roborovski_writer_plugin_impl::commit() {
+   reap(true);
    publish_unpublished();
    finish_compression();
-   const uint32_t before = committed_head();
    check_headroom();
    const auto committing = std::chrono::steady_clock::now();
-   const bool committed  = out->commit();
+   auto       job        = out->stage_commit();
+   out->run_commit(job);
    perf_commit_time += std::chrono::steady_clock::now() - committing;
-   if (!committed)
+   perf_counts counts;
+   if (job.changed) {
+      counts       = std::exchange(perf_published, {.glob = perf_published.glob});
+      since_commit = 0;
+   }
+   adopt_commit(job, counts);
+}
+
+void roborovski_writer_plugin_impl::start_commit() {
+   reap(true);
+   publish_unpublished();
+   finish_compression();
+   check_headroom();
+   const auto staging = std::chrono::steady_clock::now();
+   in_flight          = out->stage_commit();
+   in_flight_counts   = in_flight->changed ? std::exchange(perf_published, {.glob = perf_published.glob}) : perf_counts{};
+   since_commit       = 0;
+   commit_thread->start([this] { out->run_commit(*in_flight); });
+   perf_commit_time += std::chrono::steady_clock::now() - staging;
+}
+
+void roborovski_writer_plugin_impl::reap(bool block) {
+   if (!in_flight || (!block && !commit_thread->done()))
       return;
-   since_commit            = 0;
-   perf_committed.blocks += perf_published.blocks;
-   perf_committed.actions += perf_published.actions;
-   perf_committed.transactions += perf_published.transactions;
-   perf_committed.bytes += perf_published.bytes;
-   perf_committed.glob = std::max(perf_committed.glob, perf_published.glob);
-   perf_published      = {.glob = perf_published.glob};
+   const auto waiting = std::chrono::steady_clock::now();
+   try {
+      commit_thread->wait();
+   } catch (...) {
+      in_flight.reset();
+      throw;
+   }
+   perf_commit_time += std::chrono::steady_clock::now() - waiting;
+   const auto job = std::move(*in_flight);
+   in_flight.reset();
+   adopt_commit(job, in_flight_counts);
+}
+
+void roborovski_writer_plugin_impl::settle() {
+   try {
+      reap(true);
+   } catch (const std::exception& e) {
+      fc_elog(_roborovski_writer_log, "Roborovski writer's commit in flight failed: ${e}", ("e", e.what()));
+   }
+}
+
+void roborovski_writer_plugin_impl::adopt_commit(const commit_job& job, const perf_counts& counts) {
+   const uint32_t before = committed_head();
+   if (!out->finish_commit(job))
+      return;
+   perf_committed.blocks += counts.blocks;
+   perf_committed.actions += counts.actions;
+   perf_committed.transactions += counts.transactions;
+   perf_committed.bytes += counts.bytes;
+   perf_committed.glob = std::max(perf_committed.glob, counts.glob);
    const auto&   m         = out->committed();
    const int64_t done      = now_us();
    metrics.committed_block = m.head;

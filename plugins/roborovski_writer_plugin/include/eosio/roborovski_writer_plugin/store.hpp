@@ -18,6 +18,14 @@ struct open_report {
    bool            abi_cut = false;
 };
 
+struct commit_job {
+   abi_writer::extent abi_extent;
+   slice_sync_plan    core;
+   manifest           next;
+   bool               changed       = false;
+   double             fsync_seconds = 0;
+};
+
 // Owns core storage and the ABI cache for the life of the process and publishes commits through the manifest.
 class store {
 public:
@@ -39,6 +47,11 @@ public:
    // ABI sync, core sync, manifest replace; false when nothing changed since the last commit.
    bool commit();
 
+   // Stage and finish on the appending thread; run may go to another thread, one job at a time.
+   commit_job stage_commit();
+   void       run_commit(commit_job& job) const;
+   bool       finish_commit(const commit_job& job);
+
    double last_fsync_seconds() const { return fsync_seconds; }
 
    void close();
@@ -57,6 +70,7 @@ private:
    binding                      core_bind;
    binding                      abi_bind;
    manifest                     current;
+   manifest                     staged;
    bool                         have_manifest    = false;
    bool                         bindings_unsaved = false;
    open_report                  report;

@@ -46,6 +46,7 @@ store::store(const std::filesystem::path& core_dir, const std::filesystem::path&
       throw data_corruption_exception("the ABI cache does not match its committed extent after recovery");
    sync_dir(abi_root);
    std::memcpy(head_id.data(), current.head_id.data(), 32);
+   staged = current;
    write_file_replace(published_path(core_root), current.serialize());
 }
 
@@ -162,38 +163,60 @@ void store::append(const prepared_block& block) {
 }
 
 bool store::commit() {
-   const auto start      = std::chrono::steady_clock::now();
-   const auto abi_extent = abi->sync();
-   fault_point("abi_synced", core->get_last_block());
-   const auto tail = core->sync();
-   fault_point("core_synced", tail.head);
-   fsync_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+   auto job = stage_commit();
+   run_commit(job);
+   return finish_commit(job);
+}
 
-   if (tail.head < current.head)
+commit_job store::stage_commit() {
+   commit_job job;
+   job.abi_extent  = abi->stage();
+   job.core        = core->stage_sync();
+   const auto& tail = job.core.tail;
+   if (tail.head < staged.head)
       throw data_corruption_exception("core head " + std::to_string(tail.head) + " is below committed head " +
-                                      std::to_string(current.head));
-   if (abi_extent.index_len < current.abi_index_len || abi_extent.data_end < current.abi_data_end)
+                                      std::to_string(staged.head));
+   if (job.abi_extent.index_len < staged.abi_index_len || job.abi_extent.data_end < staged.abi_data_end)
       throw data_corruption_exception("the ABI cache shrank below its committed extent");
 
-   manifest next        = current;
-   next.head            = tail.head;
-   next.slice_data_end  = tail.slice_data_end;
-   next.slice_index_len = tail.slice_index_len;
-   next.abi_data_end    = abi_extent.data_end;
-   next.abi_index_len   = abi_extent.index_len;
-   next.abi_floor       = pending_floor;
-   if (tail.head != current.head)
-      next.head_id = head_id;
-   if (next == current)
-      return false;
+   job.next                 = staged;
+   job.next.head            = tail.head;
+   job.next.slice_data_end  = tail.slice_data_end;
+   job.next.slice_index_len = tail.slice_index_len;
+   job.next.abi_data_end    = job.abi_extent.data_end;
+   job.next.abi_index_len   = job.abi_extent.index_len;
+   job.next.abi_floor       = pending_floor;
+   if (tail.head != staged.head)
+      job.next.head_id = head_id;
+   job.changed = !(job.next == staged);
+   staged      = job.next;
+   return job;
+}
 
+void store::run_commit(commit_job& job) const {
+   const auto start = std::chrono::steady_clock::now();
+   abi->sync_files();
+   fault_point("abi_synced", job.core.tail.head);
+   run_slice_sync(job.core);
+   fault_point("core_synced", job.core.tail.head);
+   job.fsync_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+   if (!job.changed)
+      return;
+
+   const auto&        next = job.next;
    atomic_write_steps steps;
    steps.after_rename   = [&] { fault_point("manifest_renamed", next.head); };
    steps.after_dir_sync = [&] { fault_point("manifest_dir_synced", next.head); };
    write_file_atomic_durable(manifest_path(core_root), next.serialize(), steps);
-   current = next;
    write_file_replace(published_path(core_root), next.serialize());
    fault_point("published_renamed", next.head);
+}
+
+bool store::finish_commit(const commit_job& job) {
+   fsync_seconds = job.fsync_seconds;
+   if (!job.changed)
+      return false;
+   current = job.next;
    return true;
 }
 

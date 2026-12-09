@@ -52,6 +52,16 @@ void abi_writer::write(const abi_record& record) {
    ++entry_count;
 }
 
+abi_writer::extent abi_writer::stage() {
+   flush();
+   return {data_offset, static_cast<uint32_t>(entry_count)};
+}
+
+void abi_writer::sync_files() const {
+   sync_file(dir / "abis.dat");
+   sync_file(dir / "abis.index");
+}
+
 abi_writer::extent abi_writer::sync() {
    flush();
    sync_fd(data_file.fileno(), (dir / "abis.dat").string());

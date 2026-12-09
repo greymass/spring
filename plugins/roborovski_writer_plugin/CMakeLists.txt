@@ -11,6 +11,7 @@ add_library( roborovski_writer_plugin
              fault.cpp
              progress.cpp
              compressor.cpp
+             committer.cpp
              store.cpp
              ${HEADERS} )
 

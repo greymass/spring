@@ -24,6 +24,14 @@ struct slice_bounds {
    uint32_t slice_index_len = 0;
 };
 
+struct slice_sync_plan {
+   std::vector<std::filesystem::path> dirs;
+   std::filesystem::path              root;
+   slice_bounds                       tail;
+};
+
+void run_slice_sync(const slice_sync_plan& plan);
+
 class slice_writer {
 public:
    slice_writer(const std::filesystem::path& dir, fc::logger& log);
@@ -44,6 +52,7 @@ public:
                           uint64_t glob_max);
    void flush();
    slice_bounds sync();
+   slice_sync_plan stage_sync();
    void close();
 
    std::vector<char> compress(const std::vector<char>& input);
