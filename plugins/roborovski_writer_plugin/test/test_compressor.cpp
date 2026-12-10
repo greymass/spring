@@ -7,6 +7,8 @@
 #include <fc/bitutil.hpp>
 
 #include <future>
+#include <mutex>
+#include <thread>
 
 #include <list>
 #include <limits>
@@ -189,6 +191,30 @@ BOOST_AUTO_TEST_CASE(worker_build_matches_inline) {
       }
    }
    BOOST_TEST(c.wait().empty());
+}
+
+BOOST_AUTO_TEST_CASE(traces_released_on_adding_thread) {
+   std::list<prepared_block> blocks;
+   std::vector<std::thread::id> freed_on;
+   std::mutex               freed_mutex;
+   compressor c(4, 8);
+   for (uint32_t i = 1; i < 20; ++i) {
+      if (i % 4 == 0)
+         continue;
+      auto f = fixture(i);
+      f.onblock->trace = std::shared_ptr<transaction_trace>(
+          new transaction_trace(*f.onblock->trace), [&](transaction_trace* p) {
+             std::lock_guard g(freed_mutex);
+             freed_on.push_back(std::this_thread::get_id());
+             delete p;
+          });
+      enqueue(c, blocks.emplace_back(), std::move(f));
+   }
+   c.wait();
+   std::lock_guard g(freed_mutex);
+   BOOST_TEST(freed_on.size() == 15u);
+   for (const auto& id : freed_on)
+      BOOST_TEST((id == std::this_thread::get_id()));
 }
 
 BOOST_AUTO_TEST_CASE(build_failure_surfaces_at_wait) {

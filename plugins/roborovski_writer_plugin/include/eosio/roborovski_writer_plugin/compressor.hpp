@@ -3,6 +3,7 @@
 
 #include <zstd.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -43,6 +44,7 @@ private:
 
    size_t                       batch_size;
    size_t                       max_pending;
+   size_t                       added_count = 0;
    std::vector<job>             batch;
    std::vector<prepared_block*> added;
 
@@ -50,7 +52,9 @@ private:
    std::condition_variable       work_ready;
    std::condition_variable       work_done;
    std::deque<std::vector<job>>  queue;
-   size_t                        pending  = 0;
+   // Finished jobs come back so the adding thread frees the traces it allocated.
+   std::deque<std::vector<job>>  returned;
+   std::atomic<size_t>           finished = 0;
    bool                          busy     = false;
    bool                          stopping = false;
    std::exception_ptr            error;

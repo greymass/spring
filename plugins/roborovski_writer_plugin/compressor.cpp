@@ -39,18 +39,14 @@ void compressor::add(prepared_block& target, signed_block_ptr block, const block
 
 void compressor::add(job&& j) {
    try {
-      {
+      if (added_count - finished.load() >= max_pending) {
+         submit();
          std::unique_lock g(mutex);
-         if (pending == max_pending) {
-            g.unlock();
-            submit();
-            g.lock();
-            work_done.wait(g, [&] { return pending < max_pending; });
-         }
-         added.push_back(j.target);
-         batch.push_back(std::move(j));
-         ++pending;
+         work_done.wait(g, [&] { return added_count - finished.load() < max_pending; });
       }
+      added.push_back(j.target);
+      batch.push_back(std::move(j));
+      ++added_count;
       if (batch.size() >= batch_size)
          submit();
    } catch (...) {
@@ -64,9 +60,11 @@ void compressor::add(job&& j) {
 void compressor::submit() {
    if (batch.empty())
       return;
+   std::deque<std::vector<job>> done;
    {
       std::lock_guard g(mutex);
       queue.push_back(std::move(batch));
+      done.swap(returned);
    }
    batch = {};
    work_ready.notify_one();
@@ -81,11 +79,13 @@ std::vector<prepared_block*> compressor::wait() {
       if (!error)
          error = std::current_exception();
    }
-   std::exception_ptr failure;
+   std::exception_ptr           failure;
+   std::deque<std::vector<job>> done;
    {
       std::unique_lock g(mutex);
       work_done.wait(g, [&] { return queue.empty() && !busy; });
       failure = error;
+      done.swap(returned);
    }
    if (failure) {
       try {
@@ -98,9 +98,9 @@ std::vector<prepared_block*> compressor::wait() {
          throw compression_exception("unknown block build or compression failure");
       }
    }
-   std::vector<prepared_block*> done;
-   done.swap(added);
-   return done;
+   std::vector<prepared_block*> targets;
+   targets.swap(added);
+   return targets;
 }
 
 void compressor::run() {
@@ -139,12 +139,14 @@ void compressor::run() {
             failure = std::current_exception();
          }
       }
-      const auto finished = jobs.size();
-      jobs.clear();
+      for (auto& j : jobs)
+         j.raw = {};
+      const auto count = jobs.size();
       g.lock();
+      returned.push_back(std::move(jobs));
       if (failure && !error)
          error = failure;
-      pending -= finished;
+      finished += count;
       busy = false;
       work_done.notify_all();
    }
