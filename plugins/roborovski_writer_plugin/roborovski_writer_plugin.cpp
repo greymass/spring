@@ -13,6 +13,7 @@
 #include <eosio/resource_monitor_plugin/resource_monitor_plugin.hpp>
 
 #include <boost/signals2/connection.hpp>
+#include <fc/io/raw.hpp>
 #include <fc/log/logger.hpp>
 
 #include <atomic>
@@ -123,6 +124,8 @@ struct roborovski_writer_plugin_impl {
    uint64_t              headroom_bytes     = 0;
    uint32_t              unchecked_blocks   = 0;
    uint32_t              unsafe_block       = 0;
+   uint32_t              unsafe_held_block  = 0;
+   bool                  compression_failed = false;
    uint64_t              buffer_limit_bytes = 0;
    uint32_t              log_interval_s     = 0;
    uint32_t              replay_target      = 0;
@@ -140,6 +143,7 @@ struct roborovski_writer_plugin_impl {
    std::unique_ptr<buffer_log>               buffer;
    std::multimap<uint32_t, prepared_block>   held;
    uint64_t                                  held_bytes = 0;
+   uint64_t                                  held_placeholder_bytes = 0;
    ZSTD_CCtx*                                zstd_ctx   = nullptr;
    std::unique_ptr<compressor>               replay_compressor;
    std::unique_ptr<committer>                commit_thread;
@@ -203,6 +207,7 @@ struct roborovski_writer_plugin_impl {
    void     settle();
    void     adopt_commit(const commit_job& job, const perf_counts& counts);
    void     check_headroom();
+   void     check_buffer_limit(uint64_t extra = 0) const;
    std::filesystem::path replay_abort_path() const { return buffer_dir / "replay-abort"; }
    void     record_replay_abort(const std::string& reason);
    void     clear_replay_abort(const variables_map& options);
@@ -237,16 +242,11 @@ void roborovski_writer_plugin_impl::guarded(const char* where, F&& f) {
    failed = true;
    metrics.failures_total++;
    fc_elog(_roborovski_writer_log, "Roborovski writer failed in ${w}: ${e}", ("w", where)("e", reason));
-   if (unsafe_block) {
-      try {
-         record_replay_abort(reason);
-      } catch (const std::exception& e) {
-         fc_elog(_roborovski_writer_log, "Roborovski writer failed to record the replay abort: ${e}", ("e", e.what()));
-      }
-   }
+   record_replay_abort(reason);
    try {
       spill();
    } catch (const std::exception& e) {
+      record_replay_abort(e.what());
       fc_elog(_roborovski_writer_log, "Roborovski writer failed to buffer its held blocks: ${e}", ("e", e.what()));
    }
    app().quit();
@@ -363,10 +363,12 @@ void roborovski_writer_plugin_impl::plugin_startup() {
    } catch (const std::exception& e) {
       failed = true;
       metrics.failures_total++;
+      record_replay_abort(e.what());
       fc_elog(_roborovski_writer_log, "Roborovski writer failed at startup: ${e}", ("e", e.what()));
       try {
          spill();
       } catch (const std::exception& se) {
+         record_replay_abort(se.what());
          fc_elog(_roborovski_writer_log, "Roborovski writer failed to buffer its held blocks: ${e}", ("e", se.what()));
       }
       throw;
@@ -390,10 +392,16 @@ void roborovski_writer_plugin_impl::stop() {
    try {
       if (!failed)
          commit();
+   } catch (const std::exception& e) {
+      record_replay_abort(e.what());
+      fc_elog(_roborovski_writer_log, "Roborovski writer failed its shutdown commit: ${e}", ("e", e.what()));
+   }
+   try {
       spill();
       fc_ilog(_roborovski_writer_log, "Roborovski writer stopped at committed block ${b}", ("b", committed_head()));
    } catch (const std::exception& e) {
-      fc_elog(_roborovski_writer_log, "Roborovski writer failed its shutdown commit: ${e}", ("e", e.what()));
+      record_replay_abort(e.what());
+      fc_elog(_roborovski_writer_log, "Roborovski writer failed to buffer its held blocks: ${e}", ("e", e.what()));
    }
    settle();
    try {
@@ -424,12 +432,19 @@ void roborovski_writer_plugin_impl::check_headroom() {
 }
 
 void roborovski_writer_plugin_impl::record_replay_abort(const std::string& reason) {
-   const std::string note = "block " + std::to_string(unsafe_block) + ": " + reason;
-   write_file_atomic_durable(replay_abort_path(), std::vector<char>(note.begin(), note.end()));
-   fc_elog(_roborovski_writer_log,
-           "nodeos applied block ${b} without an undo session, so its state changes stay in chain state; nodeos "
-           "will not start with the writer until chain state is rebuilt",
-           ("b", unsafe_block));
+   const uint32_t block = unsafe_block ? unsafe_block : compression_failed ? unsafe_held_block : 0;
+   if (!block)
+      return;
+   try {
+      const std::string note = "block " + std::to_string(block) + ": " + reason;
+      write_file_atomic_durable(replay_abort_path(), std::vector<char>(note.begin(), note.end()));
+      fc_elog(_roborovski_writer_log,
+              "nodeos applied block ${b} without an undo session, so its state changes stay in chain state; nodeos "
+              "will not start with the writer until chain state is rebuilt",
+              ("b", block));
+   } catch (const std::exception& e) {
+      fc_elog(_roborovski_writer_log, "Roborovski writer failed to record the replay abort: ${e}", ("e", e.what()));
+   }
 }
 
 void roborovski_writer_plugin_impl::clear_replay_abort(const variables_map& options) {
@@ -452,14 +467,30 @@ void roborovski_writer_plugin_impl::clear_replay_abort(const variables_map& opti
 }
 
 void roborovski_writer_plugin_impl::finish_compression() {
-   for (auto* p : replay_compressor->wait())
-      held_bytes = held_bytes - ZSTD_compressBound(p->raw_size) + p->compressed.size();
+   std::vector<prepared_block*> done;
+   try {
+      done = replay_compressor->wait();
+   } catch (const compression_exception&) {
+      compression_failed = true;
+      throw;
+   }
+   held_bytes -= std::exchange(held_placeholder_bytes, 0);
+   for (auto* p : done)
+      held_bytes += p->compressed.size();
+}
+
+void roborovski_writer_plugin_impl::check_buffer_limit(uint64_t extra) const {
+   if (pending_bytes() + extra > buffer_limit_bytes)
+      throw io_exception("the buffer holds " + std::to_string(pending_bytes() / MIB) +
+                         " MiB awaiting irreversibility, above the " + std::to_string(buffer_limit_bytes / MIB) +
+                         " MiB bound; nodeos has not advanced finality past block " + std::to_string(committed_head()));
 }
 
 void roborovski_writer_plugin_impl::publish_unpublished() {
    if (unpublished.empty())
       return;
    finish_compression();
+   check_buffer_limit();
    auto queued = std::move(unpublished);
    unpublished.clear();
    for (const auto& [num, id] : queued)
@@ -477,6 +508,7 @@ void roborovski_writer_plugin_impl::spill() {
       buffer->append(p, true);
    held.clear();
    held_bytes = 0;
+   unsafe_held_block = 0;
    fc_ilog(_roborovski_writer_log, "Buffered ${n} held blocks above committed block ${b}", ("n", n)("b", committed_head()));
 }
 
@@ -578,20 +610,19 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
 
    if (!live)
       fault_point("replay_block_accepted", block_num);
-   auto built = build_block(*block, id, onblock_trace, cached_traces);
-   cached_traces.clear();
-   onblock_trace.reset();
-
    prepared_block p;
-   p.block_num    = built.block_num;
-   p.id           = id;
-   p.parent       = block->previous;
-   p.glob_min     = built.glob_min;
-   p.glob_max     = built.glob_max;
-   p.action_count = built.action_count;
-   p.raw_size     = built.blob.size();
-   p.abis         = std::move(built.abis);
+   p.block_num = block_num;
+   p.id        = id;
+   p.parent    = block->previous;
    if (live) {
+      auto built = build_block(*block, id, onblock_trace, cached_traces);
+      cached_traces.clear();
+      onblock_trace.reset();
+      p.glob_min     = built.glob_min;
+      p.glob_max     = built.glob_max;
+      p.action_count = built.action_count;
+      p.raw_size     = built.blob.size();
+      p.abis         = std::move(built.abis);
       std::vector<char> c(ZSTD_compressBound(built.blob.size()));
       size_t n = ZSTD_compressCCtx(zstd_ctx, c.data(), c.size(), built.blob.data(), built.blob.size(), ZSTD_LEVEL);
       if (ZSTD_isError(n))
@@ -602,18 +633,17 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
 
    if (live)
       check_headroom();
-   const uint64_t size = live ? p.compressed.size() : ZSTD_compressBound(p.raw_size);
-   if (pending_bytes() + size > buffer_limit_bytes)
-      throw io_exception("the buffer holds " + std::to_string(pending_bytes() / MIB) +
-                         " MiB awaiting irreversibility, above the " + std::to_string(buffer_limit_bytes / MIB) +
-                         " MiB bound; nodeos has not advanced finality past block " + std::to_string(committed_head()));
+   const uint64_t size = live ? p.compressed.size() : fc::raw::pack_size(*block);
+   check_buffer_limit(size);
    if (live) {
       buffer->append(p, true);
       fault_point("buffer_synced", block_num);
    } else {
-      held_bytes += size;
       auto it = held.emplace(block_num, std::move(p));
-      replay_compressor->add(it->second, std::move(built.blob));
+      held_bytes += size;
+      held_placeholder_bytes += size;
+      unsafe_held_block = std::max(unsafe_held_block, unsafe_block);
+      replay_compressor->add(it->second, block, id, std::move(onblock_trace), std::move(cached_traces));
    }
 
    metrics.prepared_block = block_num;
@@ -718,6 +748,8 @@ void roborovski_writer_plugin_impl::commit() {
    reap(true);
    publish_unpublished();
    finish_compression();
+   if (!held.empty())
+      check_buffer_limit();
    check_headroom();
    const auto committing = std::chrono::steady_clock::now();
    auto       job        = out->stage_commit();
@@ -735,6 +767,8 @@ void roborovski_writer_plugin_impl::start_commit() {
    reap(true);
    publish_unpublished();
    finish_compression();
+   if (!held.empty())
+      check_buffer_limit();
    check_headroom();
    const auto staging = std::chrono::steady_clock::now();
    in_flight          = out->stage_commit();
@@ -793,8 +827,11 @@ void roborovski_writer_plugin_impl::adopt_commit(const commit_job& job, const pe
    }
    notified_at.erase(notified_at.begin(), notified_at.upper_bound(m.head));
 
+   // Blocks through this head finished compression before the commit was staged.
    for (auto it = held.begin(); it != held.end() && it->first <= m.head; it = held.erase(it))
       held_bytes -= it->second.compressed.size();
+   if (unsafe_held_block <= m.head)
+      unsafe_held_block = 0;
    if (buffer->discard_through(m.head) > 0)
       fault_point("segment_reclaimed", m.head);
    const uint32_t highest = std::max(buffer->highest(), held.empty() ? 0u : held.rbegin()->first);

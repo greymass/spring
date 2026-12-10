@@ -1,9 +1,15 @@
+#include <eosio/roborovski_writer_plugin/block_builder.hpp>
 #include <eosio/roborovski_writer_plugin/compressor.hpp>
+#include <eosio/roborovski_writer_plugin/fault.hpp>
+
+#include <algorithm>
 
 namespace eosio::roborovski_writer {
 
-compressor::compressor(size_t batch_size)
-   : batch_size(batch_size) {
+compressor::compressor(size_t batch_size, size_t max_pending)
+   : batch_size(std::min(batch_size, max_pending)), max_pending(max_pending) {
+   if (!batch_size || !max_pending)
+      throw writer_exception("compressor batch size and queue bound must be positive");
    ctx = ZSTD_createCCtx();
    if (!ctx)
       throw compression_exception("failed to create a zstd compression context");
@@ -23,10 +29,36 @@ compressor::~compressor() {
 }
 
 void compressor::add(prepared_block& target, std::vector<char>&& raw) {
-   batch.push_back({&target, std::move(raw)});
-   added.push_back(&target);
-   if (batch.size() >= batch_size)
-      submit();
+   add({&target, std::move(raw)});
+}
+
+void compressor::add(prepared_block& target, signed_block_ptr block, const block_id_type& id,
+                     std::optional<cached_trace>&& onblock, std::map<transaction_id_type, cached_trace>&& traces) {
+   add({&target, {}, std::move(block), id, std::move(onblock), std::move(traces)});
+}
+
+void compressor::add(job&& j) {
+   try {
+      {
+         std::unique_lock g(mutex);
+         if (pending == max_pending) {
+            g.unlock();
+            submit();
+            g.lock();
+            work_done.wait(g, [&] { return pending < max_pending; });
+         }
+         added.push_back(j.target);
+         batch.push_back(std::move(j));
+         ++pending;
+      }
+      if (batch.size() >= batch_size)
+         submit();
+   } catch (...) {
+      std::lock_guard g(mutex);
+      if (!error)
+         error = std::current_exception();
+      throw;
+   }
 }
 
 void compressor::submit() {
@@ -37,22 +69,37 @@ void compressor::submit() {
       queue.push_back(std::move(batch));
    }
    batch = {};
-   batch.reserve(batch_size);
    work_ready.notify_one();
+   batch.reserve(batch_size);
 }
 
 std::vector<prepared_block*> compressor::wait() {
-   submit();
-   std::string failure;
+   try {
+      submit();
+   } catch (...) {
+      std::lock_guard g(mutex);
+      if (!error)
+         error = std::current_exception();
+   }
+   std::exception_ptr failure;
    {
       std::unique_lock g(mutex);
       work_done.wait(g, [&] { return queue.empty() && !busy; });
-      failure.swap(error);
+      failure = error;
+   }
+   if (failure) {
+      try {
+         std::rethrow_exception(failure);
+      } catch (const fc::exception& e) {
+         throw compression_exception(e.to_detail_string());
+      } catch (const std::exception& e) {
+         throw compression_exception(e.what());
+      } catch (...) {
+         throw compression_exception("unknown block build or compression failure");
+      }
    }
    std::vector<prepared_block*> done;
    done.swap(added);
-   if (!failure.empty())
-      throw compression_exception(failure);
    return done;
 }
 
@@ -65,32 +112,41 @@ void compressor::run() {
       auto jobs = std::move(queue.front());
       queue.pop_front();
       busy = true;
-      const bool skip = !error.empty();
+      const bool skip = bool(error);
       g.unlock();
-      std::string failure;
+      std::exception_ptr failure;
       if (!skip) {
          try {
             for (auto& j : jobs) {
+               if (j.block) {
+                  fault_point("replay_block_build", j.target->block_num);
+                  auto built = build_block(*j.block, j.id, j.onblock, j.traces);
+                  j.target->glob_min     = built.glob_min;
+                  j.target->glob_max     = built.glob_max;
+                  j.target->action_count = built.action_count;
+                  j.target->raw_size     = built.blob.size();
+                  j.target->abis         = std::move(built.abis);
+                  j.raw                 = std::move(built.blob);
+               }
                std::vector<char> c(ZSTD_compressBound(j.raw.size()));
                size_t n = ZSTD_compressCCtx(ctx, c.data(), c.size(), j.raw.data(), j.raw.size(), ZSTD_LEVEL);
-               if (ZSTD_isError(n)) {
-                  failure = std::string("zstd compression failed: ") + ZSTD_getErrorName(n);
-                  break;
-               }
+               if (ZSTD_isError(n))
+                  throw compression_exception(std::string("zstd compression failed: ") + ZSTD_getErrorName(n));
                c.resize(n);
                j.target->compressed = std::move(c);
             }
-         } catch (const std::exception& e) {
-            failure = e.what();
+         } catch (...) {
+            failure = std::current_exception();
          }
       }
+      const auto finished = jobs.size();
       jobs.clear();
       g.lock();
-      if (!failure.empty() && error.empty())
+      if (failure && !error)
          error = failure;
+      pending -= finished;
       busy = false;
-      if (queue.empty())
-         work_done.notify_all();
+      work_done.notify_all();
    }
 }
 

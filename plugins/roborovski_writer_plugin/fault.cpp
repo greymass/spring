@@ -14,7 +14,7 @@ const std::set<std::string> known_points = {
     "buffer_synced",  "abi_synced",   "core_synced",       "manifest_renamed",
     "manifest_dir_synced", "published_renamed", "segment_reclaimed", "slice_rotated", "abi_initialized",
     "core_binding_written", "chain_id_core_written", "recovery_published", "replay_block_started",
-    "replay_block_accepted",
+    "replay_block_accepted", "replay_block_build",
 };
 
 std::optional<fault_spec>                         active;
