@@ -86,9 +86,9 @@ The buffer grows while nodeos waits for finality. If finality stalls long enough
 
 The resource monitor plugin, when loaded, also watches all three directories.
 
-### Replay speed
+### CPU frequency governor
 
-Set the CPU frequency governor to `performance` for a replay with the plugin. On an AMD EPYC 75F3, a Jungle4 replay of 5,000,000 blocks took 13% less time under `performance` than under `schedutil`. The setting applies to every core until the host restarts or it is changed back:
+Run nodeos under the `performance` CPU frequency governor:
 
 ```
 echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
