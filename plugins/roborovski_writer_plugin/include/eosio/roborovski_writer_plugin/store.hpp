@@ -7,8 +7,10 @@
 
 #include <fc/log/logger.hpp>
 
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <vector>
 
 namespace eosio::roborovski_writer {
 
@@ -47,7 +49,6 @@ public:
    // ABI sync, core sync, manifest replace; false when nothing changed since the last commit.
    bool commit();
 
-   // Stage and finish on the appending thread; run may go to another thread, one job at a time.
    commit_job stage_commit();
    void       run_commit(commit_job& job) const;
    bool       finish_commit(const commit_job& job);
@@ -80,6 +81,18 @@ private:
    hash_bytes                    head_id{};
    uint32_t                      pending_floor = 0;
    double                        fsync_seconds = 0;
+};
+
+struct publish_job {
+   publish_job() = default;
+   publish_job(const publish_job&) = delete;
+   publish_job& operator=(const publish_job&) = delete;
+
+   std::vector<const prepared_block*> blocks;
+   std::deque<prepared_block>         buffered;
+   commit_job                        commit;
+
+   void run(store& out);
 };
 
 } // namespace eosio::roborovski_writer

@@ -147,8 +147,10 @@ struct roborovski_writer_plugin_impl {
    ZSTD_CCtx*                                zstd_ctx   = nullptr;
    std::unique_ptr<compressor>               replay_compressor;
    std::unique_ptr<committer>                commit_thread;
-   std::optional<commit_job>                 in_flight;
+   std::optional<publish_job>                in_flight;
    std::vector<std::pair<uint32_t, block_id_type>> unpublished;
+   uint32_t                                  published_head = 0;
+   hash_bytes                                published_head_id{};
 
    bool     live           = false;
    bool     failed         = false;
@@ -200,6 +202,9 @@ struct roborovski_writer_plugin_impl {
    void     catch_up();
    void     seed_abi_cache();
    void     publish(uint32_t block_num, const block_id_type& id);
+   const prepared_block& resolve_publish(uint32_t block_num, const block_id_type& id,
+                                         std::deque<prepared_block>& buffered);
+   void     track_published(const prepared_block& block);
    void     verify_committed(uint32_t block_num, const block_id_type& id);
    void     commit();
    void     start_commit();
@@ -214,7 +219,7 @@ struct roborovski_writer_plugin_impl {
    void     spill();
    void     finish_compression();
    void     publish_unpublished();
-   uint32_t queued_head() const { return unpublished.empty() ? out->written_head() : unpublished.back().first; }
+   uint32_t queued_head() const { return unpublished.empty() ? published_head : unpublished.back().first; }
    uint64_t pending_bytes() const { return buffer->disk_bytes() + held_bytes; }
    void     update_first_block();
    uint32_t committed_head() const { return out->committed().head; }
@@ -278,6 +283,8 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
       configure_fault_hook(std::getenv("ROBOROVSKI_WRITER_FAULT"), _roborovski_writer_log);
       out = std::make_unique<roborovski_writer::store>(core_dir, abi_dir, to_hash(chain.get_chain_id()),
                                                        _roborovski_writer_log);
+      published_head    = out->written_head();
+      published_head_id = out->written_head_id();
       buffer_lock = std::make_unique<writer_lock>(buffer_dir);
       buffer      = std::make_unique<buffer_log>(buffer_dir, out->core_binding().core_uuid, out->committed().epoch);
       buffer->discard_through(committed_head());
@@ -497,6 +504,7 @@ void roborovski_writer_plugin_impl::check_buffer_limit(uint64_t extra) const {
 }
 
 void roborovski_writer_plugin_impl::publish_unpublished() {
+   reap(true);
    if (unpublished.empty())
       return;
    finish_compression();
@@ -525,6 +533,7 @@ void roborovski_writer_plugin_impl::spill() {
 void roborovski_writer_plugin_impl::catch_up() {
    if (caught_up)
       return;
+   reap(true);
    caught_up = true;
    if (needs_seed)
       return;
@@ -580,6 +589,7 @@ void roborovski_writer_plugin_impl::on_block_start(uint32_t block_num) {
 }
 
 void roborovski_writer_plugin_impl::seed_abi_cache() {
+   reap(true);
    needs_seed           = false;
    auto&          chain = chain_plug->chain();
    const uint32_t head  = chain.head().block_num();
@@ -601,7 +611,6 @@ void roborovski_writer_plugin_impl::seed_abi_cache() {
    out->set_abi_floor(head > 1 ? head : 0);
    fault_point("abi_initialized", head);
    check_headroom();
-   reap(true);
    out->commit();
    update_first_block();
    fc_ilog(_roborovski_writer_log,
@@ -702,13 +711,13 @@ void roborovski_writer_plugin_impl::verify_committed(uint32_t block_num, const b
       reap(true);
    const auto want = to_hash(id);
    hash_bytes have;
-   if (block_num == out->written_head())
-      have = out->written_head_id();
+   if (block_num == published_head)
+      have = published_head_id;
    else if (block_num <= committed_head())
       have = read_stored_block_id(core_dir, block_num);
    else
       throw data_corruption_exception("irreversible block " + std::to_string(block_num) +
-                                      " arrived again below the written head " + std::to_string(out->written_head()) +
+                                      " arrived again below the written head " + std::to_string(published_head) +
                                       " before it was committed");
    if (have != want)
       throw data_corruption_exception("block " + std::to_string(block_num) + " is " + id.str() +
@@ -716,8 +725,9 @@ void roborovski_writer_plugin_impl::verify_committed(uint32_t block_num, const b
                                       " in committed history; stop and repair core storage");
 }
 
-void roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_type& id) {
-   const uint32_t head = out->written_head();
+const prepared_block& roborovski_writer_plugin_impl::resolve_publish(uint32_t block_num, const block_id_type& id,
+                                                                    std::deque<prepared_block>& buffered) {
+   const uint32_t head = published_head;
    if (head > 0 && block_num > head + 1)
       throw data_corruption_exception("core storage ends at block " + std::to_string(head) +
                                       " but nodeos made block " + std::to_string(block_num) +
@@ -729,29 +739,42 @@ void roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_t
                                       " but nodeos made block " + std::to_string(block_num) +
                                       " irreversible; blocks " + block_range(first_block, block_num - 1) +
                                       " are missing, restore from the snapshot the ABI cache was seeded from");
-   std::optional<prepared_block> block;
+   const prepared_block* block = nullptr;
    auto [lo, hi] = held.equal_range(block_num);
    for (auto it = lo; it != hi; ++it)
       if (it->second.id == id)
-         block = it->second;
+         block = &it->second;
    if (!block) {
       auto ref = buffer->find(block_num, id);
       if (!ref)
          throw data_corruption_exception("irreversible block " + std::to_string(block_num) + " " + id.str() +
                                          " is in neither committed storage nor the buffer; restore from a snapshot "
                                          "at or below block " + std::to_string(committed_head()) + " and replay");
-      block = buffer->read(block_num, *ref);
+      buffered.push_back(buffer->read(block_num, *ref));
+      block = &buffered.back();
    }
-   if (head > 0 && to_hash(block->parent) != out->written_head_id())
-      throw data_corruption_exception("buffered block " + std::to_string(block_num) +
-                                      " does not descend from block " + std::to_string(head) + " " +
-                                      hex(out->written_head_id().data(), 32));
-   out->append(*block);
+   return *block;
+}
 
+void roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_type& id) {
+   reap(true);
+   std::deque<prepared_block> buffered;
+   const auto& block = resolve_publish(block_num, id, buffered);
+   if (published_head > 0 && to_hash(block.parent) != published_head_id)
+      throw data_corruption_exception("buffered block " + std::to_string(block_num) +
+                                      " does not descend from block " + std::to_string(published_head) + " " +
+                                      hex(published_head_id.data(), 32));
+   out->append(block);
+   track_published(block);
+}
+
+void roborovski_writer_plugin_impl::track_published(const prepared_block& block) {
+   published_head    = block.block_num;
+   published_head_id = to_hash(block.id);
    perf_published.blocks += 1;
-   perf_published.actions += block->action_count;
-   perf_published.bytes += block->raw_size;
-   perf_published.glob = std::max(perf_published.glob, block->glob_max);
+   perf_published.actions += block.action_count;
+   perf_published.bytes += block.raw_size;
+   perf_published.glob = std::max(perf_published.glob, block.glob_max);
 }
 
 void roborovski_writer_plugin_impl::commit() {
@@ -775,16 +798,21 @@ void roborovski_writer_plugin_impl::commit() {
 
 void roborovski_writer_plugin_impl::start_commit() {
    reap(true);
-   publish_unpublished();
    finish_compression();
-   if (!held.empty())
-      check_buffer_limit();
+   check_buffer_limit();
    check_headroom();
    const auto staging = std::chrono::steady_clock::now();
-   in_flight          = out->stage_commit();
-   in_flight_counts   = in_flight->changed ? std::exchange(perf_published, {.glob = perf_published.glob}) : perf_counts{};
+   auto& job = in_flight.emplace();
+   job.blocks.reserve(unpublished.size());
+   for (const auto& [num, id] : unpublished) {
+      const auto& block = resolve_publish(num, id, job.buffered);
+      job.blocks.push_back(&block);
+      track_published(block);
+   }
+   unpublished.clear();
+   in_flight_counts   = std::exchange(perf_published, {.glob = perf_published.glob});
    since_commit       = 0;
-   commit_thread->start([this] { out->run_commit(*in_flight); });
+   commit_thread->start([this] { in_flight->run(*out); });
    perf_commit_time += std::chrono::steady_clock::now() - staging;
 }
 
@@ -799,7 +827,7 @@ void roborovski_writer_plugin_impl::reap(bool block) {
       throw;
    }
    perf_commit_time += std::chrono::steady_clock::now() - waiting;
-   const auto job = std::move(*in_flight);
+   const auto job = std::move(in_flight->commit);
    in_flight.reset();
    adopt_commit(job, in_flight_counts);
 }

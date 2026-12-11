@@ -1,5 +1,6 @@
 #include <boost/test/unit_test.hpp>
 
+#include <eosio/roborovski_writer_plugin/committer.hpp>
 #include <eosio/roborovski_writer_plugin/fault.hpp>
 #include <eosio/roborovski_writer_plugin/store.hpp>
 
@@ -309,6 +310,134 @@ BOOST_AUTO_TEST_CASE(a_commit_run_on_another_thread_covers_only_what_was_staged)
    BOOST_REQUIRE(got.size() == want.size());
    for (const auto& [name, bytes] : want) {
       BOOST_TEST_CONTEXT(name) { BOOST_TEST((got.at(name) == bytes)); }
+   }
+}
+
+BOOST_AUTO_TEST_CASE(publishing_on_the_commit_thread_matches_inline_files_across_rotation) {
+   fc::temp_directory tmp;
+   const fs::path     ref  = tmp.path() / "ref";
+   const fs::path     core = tmp.path() / "core";
+   {
+      store s(ref, ref / "abis", {}, store_log);
+      append_range(s, 9990, 9997);
+      s.commit();
+   }
+   fs::copy(ref, core, fs::copy_options::recursive);
+   {
+      store s(ref, ref / "abis", {}, store_log);
+      append_range(s, 9998, 10020);
+      s.commit();
+   }
+   {
+      store s(core, core / "abis", {}, store_log);
+      buffer_log buffer(tmp.path() / "buffer", s.core_binding().core_uuid, s.committed().epoch);
+      std::multimap<uint32_t, prepared_block> held;
+      publish_job job;
+      for (uint32_t n = 9998; n <= 10020; ++n) {
+         if (n % 2) {
+            job.blocks.push_back(&held.emplace(n, make_block(n))->second);
+         } else {
+            buffer.append(make_block(n), true);
+            const auto entry = buffer.find(n, make_id(n));
+            BOOST_REQUIRE(entry);
+            job.buffered.push_back(buffer.read(n, *entry));
+            job.blocks.push_back(&job.buffered.back());
+         }
+      }
+      std::vector<std::pair<std::string, std::thread::id>> events;
+      observer_guard g([&](const char* point, uint32_t) {
+         events.emplace_back(point, std::this_thread::get_id());
+      });
+      committer c;
+      c.start([&] { job.run(s); });
+      held.emplace(10021, make_block(10021));
+      BOOST_TEST(s.committed().head == 9997u);
+      c.wait();
+      BOOST_TEST(s.committed().head == 9997u);
+      BOOST_TEST(s.finish_commit(job.commit));
+      BOOST_TEST(s.committed().head == 10020u);
+      BOOST_REQUIRE_EQUAL(events.size(), 6u);
+      const std::vector<std::string> want = {"slice_rotated", "abi_synced", "core_synced", "manifest_renamed",
+                                             "manifest_dir_synced", "published_renamed"};
+      for (size_t i = 0; i < events.size(); ++i) {
+         BOOST_TEST(events[i].first == want[i]);
+         BOOST_TEST((events[i].second != std::this_thread::get_id()));
+      }
+   }
+   BOOST_TEST(fs::exists(core / slice_dir_name(1)));
+   BOOST_TEST(digests(core, false) == digests(ref, false), boost::test_tools::per_element());
+}
+
+BOOST_AUTO_TEST_CASE(publish_parent_failure_reaches_wait_and_preserves_blocks_for_spill) {
+   fc::temp_directory tmp;
+   const fs::path     core = tmp.path() / "core";
+   store s(core, core / "abis", {}, store_log);
+   s.append(make_block(9));
+   s.commit();
+   std::multimap<uint32_t, prepared_block> held;
+   publish_job job;
+   for (uint32_t n = 10; n <= 12; ++n)
+      job.blocks.push_back(&held.emplace(n, make_block(n))->second);
+   held.find(11)->second.parent = make_id(8);
+   committer c;
+   c.start([&] { job.run(s); });
+   BOOST_CHECK_EXCEPTION(c.wait(), data_corruption_exception, [](const data_corruption_exception& e) {
+      return std::string(e.what()).find("buffered block 11 does not descend from block 10") != std::string::npos;
+   });
+   BOOST_TEST(!c.started());
+   BOOST_TEST(s.committed().head == 9u);
+   BOOST_TEST(manifest::read(core)->head == 9u);
+   BOOST_TEST(s.written_head() == 10u);
+   BOOST_REQUIRE_EQUAL(held.size(), 3u);
+   buffer_log buffer(tmp.path() / "buffer", s.core_binding().core_uuid, s.committed().epoch);
+   for (const auto& [num, block] : held)
+      buffer.append(block, true);
+   for (const auto& [num, block] : held) {
+      const auto entry = buffer.find(num, block.id);
+      BOOST_REQUIRE(entry);
+      BOOST_TEST(serialize_payload(buffer.read(num, *entry)) == serialize_payload(block),
+                 boost::test_tools::per_element());
+   }
+}
+
+BOOST_AUTO_TEST_CASE(publish_rotation_fault_reaches_wait) {
+   fc::temp_directory tmp;
+   const fs::path     core = tmp.path() / "core";
+   store s(core, core / "abis", {}, store_log);
+   s.append(make_block(9999));
+   s.commit();
+   std::multimap<uint32_t, prepared_block> held;
+   publish_job job;
+   for (uint32_t n = 10000; n <= 10002; ++n)
+      job.blocks.push_back(&held.emplace(n, make_block(n))->second);
+   struct fault_guard {
+      fault_guard() { configure_fault_hook("slice_rotated:fail:10001", store_log); }
+      ~fault_guard() { configure_fault_hook(nullptr, store_log); }
+   } fault;
+   std::thread::id rotated_on;
+   observer_guard g([&](const char* point, uint32_t) {
+      if (std::string(point) == "slice_rotated")
+         rotated_on = std::this_thread::get_id();
+   });
+   committer c;
+   c.start([&] { job.run(s); });
+   BOOST_CHECK_EXCEPTION(c.wait(), io_exception, [](const io_exception& e) {
+      return std::string(e.what()).find("slice_rotated at block 10001") != std::string::npos;
+   });
+   BOOST_TEST(!c.started());
+   BOOST_TEST((rotated_on != std::thread::id{}));
+   BOOST_TEST((rotated_on != std::this_thread::get_id()));
+   BOOST_TEST(s.committed().head == 9999u);
+   BOOST_TEST(manifest::read(core)->head == 9999u);
+   BOOST_REQUIRE_EQUAL(held.size(), 3u);
+   buffer_log buffer(tmp.path() / "buffer", s.core_binding().core_uuid, s.committed().epoch);
+   for (const auto& [num, block] : held)
+      buffer.append(block, true);
+   for (const auto& [num, block] : held) {
+      const auto entry = buffer.find(num, block.id);
+      BOOST_REQUIRE(entry);
+      BOOST_TEST(serialize_payload(buffer.read(num, *entry)) == serialize_payload(block),
+                 boost::test_tools::per_element());
    }
 }
 

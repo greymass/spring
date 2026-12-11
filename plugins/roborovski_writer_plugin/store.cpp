@@ -220,6 +220,20 @@ bool store::finish_commit(const commit_job& job) {
    return true;
 }
 
+void publish_job::run(store& out) {
+   for (const auto* block : blocks) {
+      const auto head = out.written_head();
+      const auto id   = out.written_head_id();
+      if (head > 0 && std::memcmp(block->parent.data(), id.data(), id.size()) != 0)
+         throw data_corruption_exception("buffered block " + std::to_string(block->block_num) +
+                                         " does not descend from block " + std::to_string(head) + " " +
+                                         hex(id.data(), id.size()));
+      out.append(*block);
+   }
+   commit = out.stage_commit();
+   out.run_commit(commit);
+}
+
 void store::close() {
    if (core)
       core->close();
