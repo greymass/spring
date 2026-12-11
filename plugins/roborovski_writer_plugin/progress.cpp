@@ -5,6 +5,7 @@
 
 #include <cinttypes>
 #include <cstdio>
+#include <fstream>
 
 namespace eosio::roborovski_writer {
 
@@ -72,6 +73,21 @@ uint32_t block_log_end(const std::filesystem::path& blocks_dir) {
    } catch (...) {
       return 0;
    }
+}
+
+std::set<std::string> slow_cpu_governors(const std::filesystem::path& cpu_dir) {
+   std::set<std::string> slow;
+   std::error_code       ec;
+   for (const auto& entry : std::filesystem::directory_iterator(cpu_dir, ec)) {
+      const auto name = entry.path().filename().string();
+      if (name.rfind("cpu", 0) != 0 || name.size() == 3 || name.find_first_not_of("0123456789", 3) != std::string::npos)
+         continue;
+      std::ifstream in(entry.path() / "cpufreq" / "scaling_governor");
+      std::string   governor;
+      if (in >> governor && governor != "performance")
+         slow.insert(governor);
+   }
+   return slow;
 }
 
 } // namespace eosio::roborovski_writer

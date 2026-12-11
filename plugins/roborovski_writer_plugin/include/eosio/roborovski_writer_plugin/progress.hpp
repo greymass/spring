@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <set>
 #include <string>
 
 namespace eosio::chain {
@@ -30,5 +31,8 @@ uint64_t stored_transaction_count(const chain::signed_block& block);
 
 // Last block in the block log under blocks_dir from its index, or 0 when that cannot be read.
 uint32_t block_log_end(const std::filesystem::path& blocks_dir);
+
+// Frequency governors other than performance named by the cpu*/cpufreq/scaling_governor files under cpu_dir; empty when none can be read.
+std::set<std::string> slow_cpu_governors(const std::filesystem::path& cpu_dir);
 
 } // namespace eosio::roborovski_writer

@@ -336,6 +336,16 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
       guarded("irreversible block", [&] { on_irreversible_block(block, id); });
    }));
 
+   if (const auto slow = slow_cpu_governors("/sys/devices/system/cpu"); !slow.empty()) {
+      std::string names;
+      for (const auto& g : slow)
+         names += (names.empty() ? "" : ", ") + g;
+      fc_wlog(_roborovski_writer_log,
+              "CPU frequency governor ${g} is in use; nodeos replays and applies blocks markedly slower than under "
+              "performance, which the plugin's README recommends",
+              ("g", names));
+   }
+
    register_http();
    initialized = true;
 }

@@ -1,5 +1,8 @@
 #include <boost/test/unit_test.hpp>
 
+#include <fstream>
+#include <unistd.h>
+
 #include <eosio/roborovski_writer_plugin/progress.hpp>
 
 using namespace eosio::roborovski_writer;
@@ -32,6 +35,26 @@ BOOST_AUTO_TEST_CASE(unknown_target_and_idle_interval) {
 
 BOOST_AUTO_TEST_CASE(block_log_end_without_a_log) {
    BOOST_TEST(block_log_end("/nonexistent/blocks") == 0u);
+}
+
+BOOST_AUTO_TEST_CASE(slow_cpu_governors_reads_each_cpu) {
+   const auto dir = std::filesystem::temp_directory_path() / ("rw-governors-" + std::to_string(::getpid()));
+   std::filesystem::remove_all(dir);
+   auto governor = [&](const std::string& cpu, const std::string& g) {
+      std::filesystem::create_directories(dir / cpu / "cpufreq");
+      std::ofstream(dir / cpu / "cpufreq" / "scaling_governor") << g << "\n";
+   };
+   BOOST_TEST(slow_cpu_governors(dir).empty());
+   governor("cpu0", "performance");
+   governor("cpu1", "performance");
+   std::filesystem::create_directories(dir / "cpufreq");
+   std::filesystem::create_directories(dir / "cpuidle");
+   BOOST_TEST(slow_cpu_governors(dir).empty());
+   governor("cpu12", "schedutil");
+   governor("cpu13", "powersave");
+   BOOST_TEST((slow_cpu_governors(dir) == std::set<std::string>{"powersave", "schedutil"}));
+   std::filesystem::remove_all(dir);
+   BOOST_TEST(slow_cpu_governors("/nonexistent/cpu").empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
