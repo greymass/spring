@@ -419,4 +419,37 @@ BOOST_AUTO_TEST_SUITE(block_extraction)
       BOOST_REQUIRE_EQUAL(std::get<block_trace_v2>(data_log.at(0)), expected_block_trace);
    }
 
+   BOOST_AUTO_TEST_CASE(roborovski_action_trace_fields)
+   {
+      auto act = chain::action( std::vector<chain::permission_level>{{"alice"_n, "active"_n}}, "eosio.token"_n, "transfer"_n,
+                                make_transfer_data("alice"_n, "bob"_n, "0.0001 SYS"_t, "Memo!") );
+      chain::action_trace at;
+      at.action_ordinal = 2;
+      at.creator_action_ordinal = 1;
+      at.closest_unnotified_ancestor_action_ordinal = 1;
+      at.receipt.emplace(chain::action_receipt{ "bob"_n, digest_type::hash(act), 7, 5, {{"alice"_n, 9}}, 3, 4 });
+      at.receiver = "bob"_n;
+      at.act = act;
+      at.context_free = true;
+      at.elapsed = fc::microseconds(42);
+      at.account_ram_deltas.emplace("alice"_n, 128);
+
+      const auto r = to_action_trace<action_trace_v1>( at );
+      BOOST_TEST(r.action_ordinal.value == 2u);
+      BOOST_TEST(r.creator_action_ordinal.value == 1u);
+      BOOST_TEST(r.closest_unnotified_ancestor_action_ordinal.value == 1u);
+      BOOST_TEST(r.receipt_receiver == "bob"_n);
+      BOOST_TEST(r.global_sequence == 7u);
+      BOOST_TEST(r.recv_sequence == 5u);
+      BOOST_REQUIRE(r.auth_sequence.size() == 1u);
+      BOOST_TEST(r.auth_sequence.at("alice"_n) == 9u);
+      BOOST_TEST(r.code_sequence.value == 3u);
+      BOOST_TEST(r.abi_sequence.value == 4u);
+      BOOST_TEST(r.context_free);
+      BOOST_TEST(r.elapsed.count() == 42);
+      BOOST_REQUIRE(r.account_ram_deltas.size() == 1u);
+      BOOST_TEST(r.account_ram_deltas.begin()->account == "alice"_n);
+      BOOST_TEST(r.account_ram_deltas.begin()->delta == 128);
+   }
+
 BOOST_AUTO_TEST_SUITE_END()
