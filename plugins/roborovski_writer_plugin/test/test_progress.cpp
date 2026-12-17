@@ -57,4 +57,17 @@ BOOST_AUTO_TEST_CASE(slow_cpu_governors_reads_each_cpu) {
    BOOST_TEST(slow_cpu_governors("/nonexistent/cpu").empty());
 }
 
+BOOST_AUTO_TEST_CASE(warn_pending_live_from_threshold_then_every_quarter) {
+   BOOST_TEST(!warn_pending(PENDING_WARN_HEIGHTS - 1, 0, true));
+   BOOST_TEST(warn_pending(PENDING_WARN_HEIGHTS, 0, true));
+   BOOST_TEST(!warn_pending(PENDING_WARN_HEIGHTS + PENDING_WARN_HEIGHTS / 4 - 1, PENDING_WARN_HEIGHTS, true));
+   BOOST_TEST(warn_pending(PENDING_WARN_HEIGHTS + PENDING_WARN_HEIGHTS / 4, PENDING_WARN_HEIGHTS, true));
+}
+
+BOOST_AUTO_TEST_CASE(warn_pending_never_during_replay) {
+   BOOST_TEST(!warn_pending(PENDING_WARN_HEIGHTS, 0, false));
+   BOOST_TEST(!warn_pending(9000, 0, false));
+   BOOST_TEST(!warn_pending(1000000, PENDING_WARN_HEIGHTS, false));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

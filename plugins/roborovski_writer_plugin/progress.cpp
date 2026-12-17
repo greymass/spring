@@ -90,4 +90,8 @@ std::set<std::string> slow_cpu_governors(const std::filesystem::path& cpu_dir) {
    return slow;
 }
 
+bool warn_pending(size_t pending, size_t warned, bool live) {
+   return live && pending >= PENDING_WARN_HEIGHTS && pending >= warned + PENDING_WARN_HEIGHTS / 4;
+}
+
 } // namespace eosio::roborovski_writer

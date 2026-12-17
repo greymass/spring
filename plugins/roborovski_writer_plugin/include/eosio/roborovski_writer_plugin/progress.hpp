@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <set>
@@ -9,6 +10,8 @@ struct signed_block;
 }
 
 namespace eosio::roborovski_writer {
+
+constexpr size_t PENDING_WARN_HEIGHTS = 7200;
 
 struct progress_sample {
    uint32_t committed    = 0;
@@ -34,5 +37,8 @@ uint32_t block_log_end(const std::filesystem::path& blocks_dir);
 
 // Frequency governors other than performance named by the cpu*/cpufreq/scaling_governor files under cpu_dir; empty when none can be read.
 std::set<std::string> slow_cpu_governors(const std::filesystem::path& cpu_dir);
+
+// Whether a live writer holding pending blocks above its commit warns that they await irreversibility, given the count it last warned at; a replay holds blocks between commits by design and never warns.
+bool warn_pending(size_t pending, size_t warned, bool live);
 
 } // namespace eosio::roborovski_writer

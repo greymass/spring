@@ -40,7 +40,6 @@ fc::logger        _roborovski_writer_perf_log;
 
 constexpr uint32_t REPLAY_COMMIT_BLOCKS   = 10000;
 constexpr uint32_t REPLAY_HEADROOM_BLOCKS = 1000;
-constexpr size_t   PENDING_WARN_HEIGHTS = 7200;
 constexpr size_t   RECENT_RING_SIZE     = 1000;
 constexpr uint64_t MIB                  = 1024ull * 1024ull;
 
@@ -669,7 +668,7 @@ void roborovski_writer_plugin_impl::on_accepted_block(const signed_block_ptr& bl
    metrics.pending_bytes  = pending_bytes();
    const size_t pending   = block_num > committed_head() ? block_num - committed_head() : 0;
    metrics.pending_blocks = pending;
-   if (pending >= PENDING_WARN_HEIGHTS && pending >= warned_pending + PENDING_WARN_HEIGHTS / 4) {
+   if (warn_pending(pending, warned_pending, live)) {
       warned_pending = pending;
       fc_wlog(_roborovski_writer_log, "${n} blocks await irreversibility above committed block ${h}",
               ("n", pending)("h", committed_head()));
