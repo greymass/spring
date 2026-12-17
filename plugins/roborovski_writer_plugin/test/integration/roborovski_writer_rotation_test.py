@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -13,7 +14,7 @@ from TestHarness import Utils
 from roborovski_writer_store import (HeadWatcher, IDOracle, checkContiguous, checkKept, committedBlockIDs, committedView,
                                      readManifest, requireCoreverify, servedHead, verifyStore, viewThrough)
 
-# Kills the writer at the persistence points a replay past the first slice reaches, then removes and rebuilds a slice.
+# Kills the writer during replay and live sync across the first slice, then removes and rebuilds a slice.
 
 Print = Utils.Print
 
@@ -27,6 +28,8 @@ FIXTURE_ENV = "ROBOROVSKI_WRITER_CHAIN_FIXTURE"
 COREINDEX_ENV = "ROBOROVSKI_COREINDEX"
 FAULT_ENV = "ROBOROVSKI_WRITER_FAULT"
 SLICE = 10000
+PEER = ("127.0.0.1", 9877)
+PEER_ADDRESS = f"{PEER[0]}:{PEER[1]}"
 
 fixture = os.environ.get(FIXTURE_ENV)
 coreindex = os.environ.get(COREINDEX_ENV)
@@ -46,18 +49,56 @@ store = os.path.join(dataDir, "roborovski")
 runs = 0
 
 
-def startNode(fault=None, extra=()):
+def copyFixture(directory):
+    blocks = os.path.join(directory, "blocks")
+    os.makedirs(blocks)
+    for name in ("blocks.log", "blocks.index"):
+        shutil.copy2(os.path.join(fixture, name), os.path.join(blocks, name))
+    return blocks
+
+
+def startPeer(genesis):
+    peerDir = os.path.join(work, "peer")
+    blocks = copyFixture(peerDir)
+    springUtil = os.environ.get("ROBOROVSKI_SPRING_UTIL", Utils.SpringClientPath)
+    result = subprocess.run([springUtil, "block-log", "genesis", "--blocks-dir", blocks, "--output-file", genesis],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, f"segment_reclaimed: could not extract genesis: {result.stderr}"
+    cmd = [Utils.EosServerPath, "--data-dir", peerDir, "--config-dir", peerDir, "--replay-blockchain",
+           "--http-server-address", "127.0.0.1:8889", "--p2p-listen-endpoint", PEER_ADDRESS,
+           "--chain-state-db-size-mb", "4096"]
+    with open(os.path.join(work, "peer.txt"), "w") as log:
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+
+
+def waitPeer(peer):
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        assert peer.poll() is None, f"segment_reclaimed: peer exited with {peer.returncode}"
+        try:
+            with socket.create_connection(PEER, timeout=1):
+                return
+        except OSError:
+            time.sleep(0.5)
+    raise AssertionError(f"segment_reclaimed: peer did not listen on {PEER_ADDRESS} within 120 s")
+
+
+def startNode(fault=None, extra=(), replay=True, peer=None):
     global runs
     runs += 1
     env = dict(os.environ)
     env.pop(FAULT_ENV, None)
     if fault:
         env[FAULT_ENV] = fault
-    cmd = [Utils.EosServerPath, "--data-dir", dataDir, "--config-dir", dataDir, "--replay-blockchain",
+    cmd = [Utils.EosServerPath, "--data-dir", dataDir, "--config-dir", dataDir,
            "--plugin", "eosio::roborovski_writer_plugin", "--roborovski-writer-headroom-mb", "256",
            "--http-server-address", "127.0.0.1:8888", "--chain-state-db-size-mb", "4096", *extra]
-    log = open(os.path.join(work, f"stderr.{runs}.txt"), "w")
-    return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env), log.name
+    if replay:
+        cmd.append("--replay-blockchain")
+    if peer:
+        cmd.extend(["--p2p-listen-endpoint", "127.0.0.1:9876", "--p2p-peer-address", peer])
+    with open(os.path.join(work, f"stderr.{runs}.txt"), "w") as log:
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env), log.name
 
 
 def logText(path):
@@ -79,13 +120,21 @@ def waitHead(proc, want, what, timeout=900):
 
 
 def stopNode(proc):
-    proc.send_signal(signal.SIGTERM)
-    proc.wait(timeout=120)
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
 
 
-def crashAt(point, fromBlock):
-    Print(f"Fault {point}: replay with the fault armed from block {fromBlock}")
-    proc, log = startNode(f"{point}:kill" if fromBlock is None else f"{point}:kill:{fromBlock}")
+def crashAt(point, fromBlock, peer=None):
+    mode = "sync live" if peer else "replay"
+    Print(f"Fault {point}: {mode} with the fault armed from block {fromBlock}")
+    fault = f"{point}:kill" if fromBlock is None else f"{point}:kill:{fromBlock}"
+    proc, log = startNode(fault, replay=peer is None, peer=peer)
     try:
         code = proc.wait(timeout=900)
     except subprocess.TimeoutExpired:
@@ -110,18 +159,23 @@ def reference(what):
     return view
 
 
-def recover(point, before, upTo, ref=None):
+def recover(point, before, upTo, ref=None, stopAt=None, peer=None):
     watcher = HeadWatcher(store, servedHead(store)) if before else None
     if watcher:
         watcher.start()
-    proc, _ = startNode()
     try:
-        waitHead(proc, upTo, f"{point} recovery")
+        proc, _ = startNode(extra=("--terminate-at-block", str(stopAt)) if stopAt else (), peer=peer)
+        try:
+            if stopAt:
+                assert proc.wait(timeout=900) == 0, f"{point} recovery: nodeos did not stop cleanly at block {stopAt}"
+            else:
+                waitHead(proc, upTo, f"{point} recovery")
+        finally:
+            stopNode(proc)
     finally:
         if watcher:
             watcher.stop.set()
             watcher.join()
-    stopNode(proc)
     if watcher:
         assert watcher.regressed is None, f"{point}: a reader saw the head move from {watcher.regressed[0]} to {watcher.regressed[1]}"
     after = committedView(store)
@@ -155,15 +209,14 @@ def sliceDirs():
 
 testSuccessful = False
 try:
-    os.makedirs(os.path.join(dataDir, "blocks"))
-    for name in ("blocks.log", "blocks.index"):
-        shutil.copy2(os.path.join(fixture, name), os.path.join(dataDir, "blocks", name))
+    copyFixture(dataDir)
 
     before = crashAt("abi_initialized", None)
     assert before is None, "abi_initialized: a commit preceded ABI initialization on a fresh store"
-    recover("abi_initialized", None, 1000)
+    recover("abi_initialized", None, 3000, stopAt=3000)
 
     ref = reference("slice_rotated")
+    assert ref[0]["head"] < SLICE, f"slice_rotated: the reference already reaches block {ref[0]['head']}"
     before = crashAt("slice_rotated", SLICE + 1)
     checkKept(ref, before, "slice_rotated after the kill")
     full = recover("slice_rotated", before, target, ref)
@@ -174,21 +227,36 @@ try:
     assert slices[0]["finalized"] and not slices[1]["finalized"], f"slices.json {slices}"
     fullIDs = committedBlockIDs(store, sorted(full[1]))
 
-    Print("segment_reclaimed: replay into an empty store, stopping cleanly at block 5000 for the reference")
-    shutil.rmtree(store)
-    proc, _ = startNode(extra=("--terminate-at-block", "5000"))
-    assert proc.wait(timeout=900) == 0, "segment_reclaimed: nodeos did not stop cleanly at block 5000"
-    ref = reference("segment_reclaimed")
-    assert ref[0]["head"] < SLICE, f"segment_reclaimed: the reference already reaches block {ref[0]['head']}"
-    before = crashAt("segment_reclaimed", SLICE)
-    assert before[0]["head"] >= SLICE, f"segment_reclaimed: killed at committed block {before[0]['head']}"
-    checkKept(ref, before, "segment_reclaimed after the kill")
-    nums = sorted(full[1])
-    after = recover("segment_reclaimed", before, full[0]["head"], ref)
-    afterIDs = committedBlockIDs(store, nums)
-    wrong = [n for n in nums if afterIDs.get(n) != fullIDs[n]]
+    Print("segment_reclaimed: sync live from genesis, stopping cleanly at block 5000 for the reference")
+    shutil.rmtree(dataDir)
+    os.makedirs(dataDir)
+    genesis = os.path.join(work, "genesis.json")
+    peer = startPeer(genesis)
+    try:
+        waitPeer(peer)
+        proc, _ = startNode(extra=("--genesis-json", genesis, "--terminate-at-block", "5000"),
+                            replay=False, peer=PEER_ADDRESS)
+        try:
+            assert proc.wait(timeout=900) == 0, "segment_reclaimed: nodeos did not stop cleanly at block 5000"
+        finally:
+            stopNode(proc)
+        ref = reference("segment_reclaimed")
+        assert ref[0]["head"] < SLICE + 1, f"segment_reclaimed: the reference already reaches block {ref[0]['head']}"
+        before = crashAt("segment_reclaimed", SLICE, peer=PEER_ADDRESS)
+        assert before is not None, "segment_reclaimed: killed before the first commit"
+        assert before[0]["head"] >= SLICE, f"segment_reclaimed: killed at committed block {before[0]['head']}"
+        assert before[0]["epoch"] == ref[0]["epoch"], "segment_reclaimed: epoch changed since the reference"
+        checkKept(ref, before, "segment_reclaimed after the kill")
+        Print(f"segment_reclaimed: replay the writer's block log and resume live sync to block {target}")
+        after = recover("segment_reclaimed", before, target, ref, peer=PEER_ADDRESS)
+        assert after[0]["head"] >= target, f"segment_reclaimed: recovered to block {after[0]['head']}, expected {target}"
+        assert peer.poll() is None, f"segment_reclaimed: peer exited with {peer.returncode}"
+    finally:
+        stopNode(peer)
+    afterIDs = committedBlockIDs(store, sorted(after[1]))
+    wrong = [n for n in after[1] if n not in fullIDs or afterIDs.get(n) != fullIDs[n]]
     assert not wrong, f"segment_reclaimed: blocks {wrong[:5]} carry different IDs from the first replay"
-    Print(f"segment_reclaimed: the second replay holds the same block IDs through block {full[0]['head']}")
+    Print(f"segment_reclaimed: the live store holds the same block IDs through block {after[0]['head']}")
     full, fullIDs = after, afterIDs
 
     what = "the operator removed a suffix of slices"
