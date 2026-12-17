@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 
-import glob
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -261,27 +259,25 @@ try:
 
     Print(f"{what}: the trace node replays from block {backHead} to write the trace files the store resumes from")
     traceDir = os.path.join(dataDir, "traces-back")
+    liveTraceDir = traceDir + ".live"
     node.removeDataDir()
     node.cmd[0] = traceNodeos
     node.cmd = dropPlugin(node.cmd, "eosio::roborovski_writer_plugin")
     node.cmd = dropFlag(dropFlag(node.cmd, "--roborovski-writer-dir"), "--roborovski-writer-headroom-mb")
-    node.cmd += ["--plugin", "eosio::trace_api_plugin", "--trace-no-abis", "--trace-dir", traceDir]
+    node.cmd += ["--plugin", "eosio::trace_api_plugin", "--trace-no-abis", "--trace-dir", liveTraceDir]
     assert node.relaunch(chainArg=f"--snapshot {backSnapshot}", timeout=180), f"{what}: the trace node did not start"
     node.cmd = dropFlag(node.cmd, "--snapshot")
     waitFor(lambda: node.getIrreversibleBlockNum() > handoffHead + 10, 180, "the trace node to pass the store head")
 
+    # Swap only the path coreindex reads while nodeos keeps appending.
+    os.symlink(liveTraceDir, traceDir)
     code, report = preflight("trace_api", ["--trace-dir", traceDir])
     assert code == 0, f"{what}: preflight exit {code}:\n{report}"
     Print(f"{what}: preflight passed with traces for block {handoffHead + 1}")
 
     Print(f"{what}: the trace files for block {handoffHead + 1} disappear after the preflight")
-    aside = traceDir + ".aside"
-    shutil.copytree(traceDir, aside)
-    for f in glob.glob(os.path.join(traceDir, "*")):
-        if os.path.isfile(f):
-            os.remove(f)
-        else:
-            shutil.rmtree(f)
+    os.unlink(traceDir)
+    os.mkdir(traceDir)
     refused, refusedLog = start("coreindex-trace", coreindexArgs(traceDir))
     try:
         code = refused.wait(timeout=60)
@@ -293,8 +289,8 @@ try:
     assert re.search(r"^.*error.*trace files", log, re.M | re.I), f"{what}: the refusal does not name the trace files:\n{log[-2000:]}"
     keptSince(before, f"{what} refusal")
     Print(f"{what}: coreindex refused without the trace files (exit {code}); history intact")
-    shutil.rmtree(traceDir)
-    shutil.copytree(aside, traceDir)
+    os.rmdir(traceDir)
+    os.symlink(liveTraceDir, traceDir)
 
     writer, writerLog = start("coreindex-trace", coreindexArgs(traceDir))
     target = handoffHead + 30
