@@ -19,6 +19,17 @@ namespace eosio { namespace trace_api {
       chain::name                         action = {};
       std::vector<authorization_trace_v0> authorization = {};
       chain::bytes                        data = {};
+      fc::unsigned_int                    action_ordinal = {};
+      fc::unsigned_int                    creator_action_ordinal = {};
+      fc::unsigned_int                    closest_unnotified_ancestor_action_ordinal = {};
+      chain::name                         receipt_receiver = {};
+      uint64_t                            recv_sequence = 0;
+      chain::flat_map<chain::account_name, uint64_t> auth_sequence = {};
+      fc::unsigned_int                    code_sequence = 0;
+      fc::unsigned_int                    abi_sequence = 0;
+      bool                                context_free = false;
+      fc::microseconds                    elapsed = fc::microseconds{};
+      chain::flat_set<chain::account_delta> account_ram_deltas = {};
    };
 
    struct action_trace_v1  :  public action_trace_v0  {
@@ -98,7 +109,7 @@ namespace eosio { namespace trace_api {
 } }
 
 FC_REFLECT(eosio::trace_api::authorization_trace_v0, (account)(permission))
-FC_REFLECT(eosio::trace_api::action_trace_v0, (global_sequence)(receiver)(account)(action)(authorization)(data))
+FC_REFLECT(eosio::trace_api::action_trace_v0, (action_ordinal)(creator_action_ordinal)(closest_unnotified_ancestor_action_ordinal)(receipt_receiver)(global_sequence)(recv_sequence)(auth_sequence)(code_sequence)(abi_sequence)(receiver)(account)(action)(authorization)(data)(context_free)(elapsed)(account_ram_deltas))
 FC_REFLECT_DERIVED(eosio::trace_api::action_trace_v1, (eosio::trace_api::action_trace_v0),(return_value))
 FC_REFLECT(eosio::trace_api::transaction_trace_v0, (id)(actions))
 FC_REFLECT_DERIVED(eosio::trace_api::transaction_trace_v1, (eosio::trace_api::transaction_trace_v0), (status)(cpu_usage_us)(net_usage_words)(signatures)(trx_header))

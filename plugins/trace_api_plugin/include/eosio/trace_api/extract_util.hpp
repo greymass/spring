@@ -15,13 +15,24 @@ inline ActionTrace to_action_trace( const chain::action_trace& at ) {
    if constexpr(std::is_same_v<ActionTrace, action_trace_v1>) {
       r.return_value = at.return_value;
    }
+   r.action_ordinal = at.action_ordinal;
+   r.creator_action_ordinal = at.creator_action_ordinal;
+   r.closest_unnotified_ancestor_action_ordinal = at.closest_unnotified_ancestor_action_ordinal;
    if( at.receipt ) {
-      r.global_sequence = at.receipt->global_sequence;
+       r.receipt_receiver = at.receipt->receiver;
+       r.global_sequence = at.receipt->global_sequence;
+       r.recv_sequence = at.receipt->recv_sequence;
+       r.auth_sequence = at.receipt->auth_sequence;
+       r.code_sequence = at.receipt->code_sequence;
+       r.abi_sequence = at.receipt->abi_sequence;
    }
    r.authorization.reserve( at.act.authorization.size());
    for( const auto& auth : at.act.authorization ) {
       r.authorization.emplace_back( authorization_trace_v0{auth.actor, auth.permission} );
    }
+   r.context_free = at.context_free;
+   r.elapsed = at.elapsed;
+   r.account_ram_deltas = at.account_ram_deltas;
    return r;
 }
 
