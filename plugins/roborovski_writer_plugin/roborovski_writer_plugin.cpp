@@ -24,6 +24,9 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
+
+#include <sys/stat.h>
 
 namespace eosio {
 using namespace chain;
@@ -313,9 +316,18 @@ void roborovski_writer_plugin_impl::plugin_initialize(const variables_map& optio
    metrics.committed_block = committed_head();
 
    if (auto resmon = app().find_plugin<resource_monitor_plugin>()) {
-      resmon->monitor_directory(core_dir);
+      auto device = [](const std::filesystem::path& p) -> std::optional<dev_t> {
+         struct stat st{};
+         if (::stat(p.c_str(), &st) != 0)
+            return std::nullopt;
+         return st.st_dev;
+      };
       resmon->monitor_directory(abi_dir);
       resmon->monitor_directory(buffer_dir);
+      // The resource monitor logs and stats every slice directory under a registered path.
+      const auto core_device = device(core_dir);
+      if (!core_device || (core_device != device(abi_dir) && core_device != device(buffer_dir)))
+         resmon->monitor_directory(core_dir);
    }
 
    perf_start = std::chrono::steady_clock::now();
