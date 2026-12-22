@@ -3466,7 +3466,7 @@ namespace eosio {
          enqueue( go_away_message{ go_away_reason::fatal_other } );
          return;
       }
-      if( msg.generation != 1 && state() != connection_state::connected ) {
+      if( msg.generation != 1 && state() == connection_state::connecting ) {
          // benign_other so the peer redials; a peer that lost its first handshake to a close sends generation 2
          peer_wlog( p2p_conn_log, this, "first handshake has generation ${g}, expected 1", ("g", msg.generation) );
          no_retry = go_away_reason::benign_other;
