@@ -3593,9 +3593,9 @@ namespace eosio {
             }
          }
 
-         // An earlier session's benign_other only governs redialing. Clear it now that this session is accepted; left
-         // set, should_sync_from() would keep this peer out of sync after one span.
-         if( no_retry == go_away_reason::benign_other )
+         // An earlier session's benign_other or duplicate only governs redialing. Clear it now that this session is
+         // accepted; left set, should_sync_from() would keep this peer out of sync after one span.
+         if( no_retry == go_away_reason::benign_other || no_retry == go_away_reason::duplicate )
             no_retry = go_away_reason::no_reason;
 
          // we don't support the 2.1 packed_transaction & signed_block, so tell 2.1 clients we are 2.0
