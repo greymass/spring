@@ -54,6 +54,7 @@ gate unit ./plugins/roborovski_writer_plugin/test/test_roborovski_writer_plugin
 for t in controls crash two_writers restart fork cutover rotation; do
    gate "$t" python3 "tests/roborovski_writer_${t}_test.py" -v --unshared
 done
+gate fork_if python3 tests/roborovski_writer_fork_test.py -v --activate-if --unshared
 gate disk sudo -E python3 tests/roborovski_writer_disk_test.py -v --unshared
 
 img=$out/go-tmp.img

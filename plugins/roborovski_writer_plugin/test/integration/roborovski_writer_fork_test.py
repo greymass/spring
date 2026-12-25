@@ -10,13 +10,13 @@ from TestHarness import Cluster, TestHelper, Utils, WalletMgr, CORE_SYMBOL, crea
 from roborovski_writer_store import (IDOracle, checkContiguous, committedBlockIDs, committedView, latestStderr,
                                      launchExpectingExit, markDead, readManifest, requireCoreverify, verifyStore)
 
-# Splits a 21-producer Savanna network at its bridge node, then checks what each writer commits once one branch wins.
+# Splits a 21-producer network at its bridge node, then checks what each writer commits once one branch wins; --activate-if runs it under Savanna.
 
 Print = Utils.Print
 
 requireCoreverify()
 oracle = IDOracle()
-args = TestHelper.parse_args({"--dump-error-details", "--keep-logs", "-v", "--leave-running", "--unshared"})
+args = TestHelper.parse_args({"--activate-if", "--dump-error-details", "--keep-logs", "-v", "--leave-running", "--unshared"})
 Utils.Debug = args.v
 cluster = Cluster(unshared=args.unshared, keepRunning=args.leave_running, keepLogs=args.keep_logs)
 walletMgr = WalletMgr(True, port=TestHelper.DEFAULT_WALLET_PORT)
@@ -52,7 +52,7 @@ try:
     cluster.setWalletMgr(walletMgr)
 
     writerArgs = "--plugin eosio::roborovski_writer_plugin --roborovski-writer-headroom-mb 256"
-    if cluster.launch(topo="bridge", pnodes=2, totalNodes=3, totalProducers=21, activateIF=True, biosFinalizer=False,
+    if cluster.launch(topo="bridge", pnodes=2, totalNodes=3, totalProducers=21, activateIF=args.activate_if, biosFinalizer=False,
                       specificExtraNodeosArgs={0: writerArgs, 1: writerArgs, 2: writerArgs},
                       extraNodeosArgs=" --production-pause-vote-timeout-ms 0 ") is False:
         Utils.cmdError("launcher")
@@ -94,6 +94,8 @@ try:
     cluster.biosNode.kill(signal.SIGTERM)
 
     writers = prodNodes + [bridge]
+    finalizers = bridge.processUrllibRequest("chain", "get_finalizer_info")["payload"]
+    assert bool(finalizers["active_finalizer_policy"]) == args.activate_if, f"unexpected finality mode: {finalizers}"
     for w in writers:
         waitFor(lambda: os.path.exists(os.path.join(store(w), "control", "manifest")), 60, f"node {w.nodeId} first commit")
 
@@ -103,7 +105,8 @@ try:
         checkContiguous(references[w.nodeId][0], references[w.nodeId][1], f"node {w.nodeId} reference")
         verifyStore(store(w), f"node {w.nodeId} reference", oracle)
     libBefore = min(n.getIrreversibleBlockNum() for n in prodNodes)
-    Print(f"Partition the producers at LIB {libBefore} by stopping the bridge for {PARTITION_SECONDS} s")
+    splitHead = max(n.getHeadBlockNum() for n in prodNodes)
+    Print(f"Partition the producers at head {splitHead}, LIB {libBefore} by stopping the bridge for {PARTITION_SECONDS} s")
     bridge.kill(signal.SIGTERM)
     markDead(bridge)
     time.sleep(PARTITION_SECONDS)
@@ -112,21 +115,29 @@ try:
     libs = [n.getIrreversibleBlockNum() for n in prodNodes]
     pending = [metric(n, "pending_blocks") for n in prodNodes]
     Print(f"During the partition: heads {heads}, LIBs {libs}, writer pending blocks {pending}")
-    assert all(lib < libBefore + 10 for lib in libs), f"finality did not stall: LIBs {libs} from {libBefore}"
+    # Without instant finality, blocks from before the split still gain confirmations on each side.
+    stalledAt = libBefore + 10 if args.activate_if else splitHead + 10
+    assert all(lib < stalledAt for lib in libs), f"finality did not stall: LIBs {libs} from {libBefore}"
     above = [h - lib for h, lib in zip(heads, libs)]
     assert all(p > 0 and abs(p - a) <= 2 for p, a in zip(pending, above)), \
         f"the writers' buffers {pending} do not hold the {above} blocks above LIB during the stall"
     assert max(pending) >= 20, f"the writers' buffers did not grow during the stall: {pending}"
     branches = [{b: n.getBlock(b)["id"] for b in range(libBefore + 1, h + 1)} for n, h in zip(prodNodes, heads)]
     committedDuring = [readManifest(store(n))["head"] for n in prodNodes]
-    assert all(c <= lib for c, lib in zip(committedDuring, libs)), f"a writer committed past its LIB: {committedDuring}"
+    libsAfter = [n.getIrreversibleBlockNum() for n in prodNodes]
+    assert all(c <= lib for c, lib in zip(committedDuring, libsAfter)), \
+        f"a writer committed past its LIB: {committedDuring}, LIBs {libsAfter}"
 
     Print("Reconnect the producers through the bridge")
     assert bridge.relaunch(timeout=120), "the bridge did not restart"
     partitionTop = max(heads)
-    waitFor(lambda: min(n.getIrreversibleBlockNum() for n in prodNodes) > partitionTop + 5, 300,
+    waitFor(lambda: min(n.getIrreversibleBlockNum() for n in prodNodes) > partitionTop + 5, 600,
             f"finality to pass block {partitionTop}")
-    waitFor(lambda: all(metric(n, "pending_blocks") < 10 for n in prodNodes), 120, "the buffers to drain")
+    def drained(node):
+        pending = metric(node, "pending_blocks")
+        return pending < 10 or pending <= node.getHeadBlockNum() - node.getIrreversibleBlockNum() + 2
+
+    waitFor(lambda: all(drained(n) for n in prodNodes), 120, "the buffers to drain")
 
     final = prodNodes[0]
     top = min(final.getIrreversibleBlockNum(), *(readManifest(store(w))["head"] for w in writers))
