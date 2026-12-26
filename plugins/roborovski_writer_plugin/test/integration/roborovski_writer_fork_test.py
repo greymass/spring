@@ -41,12 +41,12 @@ class TraceSide:
         self.traces = os.path.join(self.dir, "traces")
         os.makedirs(self.dir)
         genesis = [a for flag in ("--genesis-json", "--genesis-timestamp") for a in (flag, peer.cmd[peer.cmd.index(flag) + 1])]
-        self.procs = [
-            self.start("nodeos", [traceNodeos, *genesis, "--data-dir", self.dir, "--config-dir", os.path.join(self.dir, "etc"), "--p2p-listen-endpoint", f"127.0.0.1:{9700 + slot}",
-                                  "--http-server-address", f"127.0.0.1:{9720 + slot}", "--p2p-peer-address", f"localhost:{9876 + peer.nodeId}",
-                                  "--plugin", "eosio::chain_api_plugin", "--plugin", "eosio::trace_api_plugin", "--trace-no-abis",
-                                  "--trace-dir", self.traces, "--trace-slice-stride", TRACE_STRIDE]),
-        ]
+        self.procs = []
+        traceSides.append(self)
+        self.procs.append(self.start("nodeos", [traceNodeos, *genesis, "--data-dir", self.dir, "--config-dir", os.path.join(self.dir, "etc"), "--p2p-listen-endpoint", f"127.0.0.1:{9700 + slot}",
+                                                "--http-server-address", f"127.0.0.1:{9720 + slot}", "--p2p-peer-address", f"localhost:{9876 + peer.nodeId}",
+                                                "--plugin", "eosio::chain_api_plugin", "--plugin", "eosio::trace_api_plugin", "--trace-no-abis",
+                                                "--trace-dir", self.traces, "--trace-slice-stride", TRACE_STRIDE]))
         waitFor(lambda: os.path.isdir(self.traces) and any(n.startswith("trace_index_") for n in os.listdir(self.traces)), 60, f"trace files in {self.traces}")
         self.procs.append(self.start("coreindex", [coreindex, "--index-storage", self.store, "--trace-dir", self.traces, "--stride", TRACE_STRIDE,
                                                    "--zstd", "--http-listen", "none", "--http-socket", "none", "--stream-enabled=false"]))
@@ -153,7 +153,8 @@ try:
         waitFor(lambda: os.path.exists(os.path.join(store(w), "control", "manifest")), 60, f"node {w.nodeId} first commit")
 
     if traceNodeos and coreindex:
-        traceSides = [TraceSide(n, i) for i, n in enumerate(prodNodes)]
+        for i, n in enumerate(prodNodes):
+            TraceSide(n, i)
         caughtUp = min(n.getIrreversibleBlockNum() for n in prodNodes)
         waitFor(lambda: all(t.head() >= caughtUp for t in traceSides), 300, f"coreindex to store block {caughtUp}")
     else:
