@@ -3,6 +3,8 @@
 import os
 import re
 import signal
+import struct
+import subprocess
 import time
 import urllib.request
 
@@ -10,7 +12,7 @@ from TestHarness import Cluster, TestHelper, Utils, WalletMgr, CORE_SYMBOL, crea
 from roborovski_writer_store import (IDOracle, checkContiguous, committedBlockIDs, committedView, latestStderr,
                                      launchExpectingExit, markDead, readManifest, requireCoreverify, verifyStore)
 
-# Splits a 21-producer network at its bridge node, then checks what each writer commits once one branch wins; --activate-if runs it under Savanna.
+# Splits a 21-producer network at its bridge node, then checks what each writer commits once one branch wins; --activate-if runs it under Savanna. With a trace-patched nodeos and coreindex, coreindex behind a trace_api node on each side is checked too.
 
 Print = Utils.Print
 
@@ -23,7 +25,58 @@ walletMgr = WalletMgr(True, port=TestHelper.DEFAULT_WALLET_PORT)
 testSuccessful = False
 
 PARTITION_SECONDS = 60
+TRACE_STRIDE = "500"
 CONTROLLER_FATAL = "Shutting down due to controller_emit_signal_exception"
+traceNodeos = os.environ.get("ROBOROVSKI_TRACE_NODEOS")
+coreindex = os.environ.get("ROBOROVSKI_COREINDEX")
+traceSides = []
+
+
+class TraceSide:
+    """A trace_api node at the default read mode that dials one producer node, with coreindex behind it."""
+
+    def __init__(self, peer, slot):
+        self.dir = os.path.join(Utils.DataDir, f"trace_side_{slot}")
+        self.store = os.path.join(self.dir, "core")
+        self.traces = os.path.join(self.dir, "traces")
+        os.makedirs(self.dir)
+        genesis = [a for flag in ("--genesis-json", "--genesis-timestamp") for a in (flag, peer.cmd[peer.cmd.index(flag) + 1])]
+        self.procs = [
+            self.start("nodeos", [traceNodeos, *genesis, "--data-dir", self.dir, "--config-dir", os.path.join(self.dir, "etc"), "--p2p-listen-endpoint", f"127.0.0.1:{9700 + slot}",
+                                  "--http-server-address", f"127.0.0.1:{9720 + slot}", "--p2p-peer-address", f"localhost:{9876 + peer.nodeId}",
+                                  "--plugin", "eosio::chain_api_plugin", "--plugin", "eosio::trace_api_plugin", "--trace-no-abis",
+                                  "--trace-dir", self.traces, "--trace-slice-stride", TRACE_STRIDE]),
+        ]
+        waitFor(lambda: os.path.isdir(self.traces) and any(n.startswith("trace_index_") for n in os.listdir(self.traces)), 60, f"trace files in {self.traces}")
+        self.procs.append(self.start("coreindex", [coreindex, "--index-storage", self.store, "--trace-dir", self.traces, "--stride", TRACE_STRIDE,
+                                                   "--zstd", "--http-listen", "none", "--http-socket", "none", "--stream-enabled=false"]))
+
+    def start(self, name, cmd):
+        with open(os.path.join(self.dir, f"{name}.log"), "w") as log:
+            return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+
+    def head(self):
+        assert all(p.poll() is None for p in self.procs), f"nodeos or coreindex in {self.dir} exited: {[p.poll() for p in self.procs]}"
+        return readManifest(self.store)["head"] if os.path.exists(os.path.join(self.store, "control", "manifest")) else 0
+
+    def entries(self):
+        """Block IDs per height, in the order trace_api wrote them."""
+        ids = {}
+        for name in sorted(n for n in os.listdir(self.traces) if n.startswith("trace_index_")):
+            with open(os.path.join(self.traces, name), "rb") as f:
+                raw = f.read()
+            at = 4
+            while at < len(raw):
+                if raw[at] == 0:
+                    ids.setdefault(struct.unpack_from("<I", raw, at + 33)[0], []).append(raw[at + 1:at + 33].hex())
+                at += 45 if raw[at] == 0 else 5
+        return ids
+
+    def stop(self):
+        for p in reversed(self.procs):
+            if p.poll() is None:
+                p.send_signal(signal.SIGTERM)
+                p.wait(timeout=60)
 
 
 def store(node):
@@ -99,6 +152,13 @@ try:
     for w in writers:
         waitFor(lambda: os.path.exists(os.path.join(store(w), "control", "manifest")), 60, f"node {w.nodeId} first commit")
 
+    if traceNodeos and coreindex:
+        traceSides = [TraceSide(n, i) for i, n in enumerate(prodNodes)]
+        caughtUp = min(n.getIrreversibleBlockNum() for n in prodNodes)
+        waitFor(lambda: all(t.head() >= caughtUp for t in traceSides), 300, f"coreindex to store block {caughtUp}")
+    else:
+        Print("No trace-patched nodeos and coreindex given, so trace_api mode is left out")
+
     references = {}
     for w in writers:
         references[w.nodeId] = committedView(store(w))
@@ -158,6 +218,20 @@ try:
         verifyStore(store(w), f"node {w.nodeId} after the partition", oracle, references[w.nodeId])
     Print(f"Every writer committed only winning-branch blocks {nums[0]}-{nums[-1]}")
 
+    if traceSides:
+        waitFor(lambda: all(t.head() >= top for t in traceSides), 120, f"coreindex to store block {top}")
+        replaced = []
+        for i, t in enumerate(traceSides):
+            t.stop()
+            written = t.entries()
+            replaced.append([b for b in nums if written[b][0] != chain[b] and written[b][-1] == chain[b]])
+            ids = committedBlockIDs(t.store, nums)
+            wrong = [b for b in nums if ids.get(b) != chain[b]]
+            assert not wrong, f"coreindex on side {i} stored blocks {wrong[:5]} that are not on the winning branch"
+            verifyStore(t.store, f"coreindex on side {i} after the partition", oracle)
+        assert any(replaced), "neither trace_api node wrote a losing block before the winning one"
+        Print(f"coreindex stored only winning-branch blocks; trace_api wrote {[len(r) for r in replaced]} losing blocks first")
+
     what = "the buffer bound"
     bridge.kill(signal.SIGTERM)
     markDead(bridge)
@@ -189,6 +263,8 @@ try:
 
     testSuccessful = True
 finally:
+    for t in traceSides:
+        t.stop()
     TestHelper.shutdown(cluster, walletMgr, testSuccessful=testSuccessful, dumpErrorDetails=args.dump_error_details)
 
 exit(0 if testSuccessful else 1)
