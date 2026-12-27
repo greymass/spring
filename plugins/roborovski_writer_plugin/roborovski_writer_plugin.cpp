@@ -167,16 +167,7 @@ struct roborovski_writer_plugin_impl {
    std::map<uint32_t, int64_t> notified_at;
    writer_metrics              metrics;
 
-   struct perf_counts {
-      uint64_t blocks       = 0;
-      uint64_t actions      = 0;
-      uint64_t transactions = 0;
-      uint64_t bytes        = 0;
-      uint64_t glob         = 0;
-   };
-   perf_counts                           perf_published;
-   perf_counts                           perf_committed;
-   perf_counts                           in_flight_counts;
+   progress_meter                        perf_meter;
    std::chrono::steady_clock::duration   perf_writer_time{};
    std::chrono::steady_clock::duration   perf_commit_time{};
    std::chrono::steady_clock::time_point perf_start;
@@ -203,7 +194,7 @@ struct roborovski_writer_plugin_impl {
 
    void     catch_up();
    void     seed_abi_cache();
-   void     publish(uint32_t block_num, const block_id_type& id);
+   build_counts publish(uint32_t block_num, const block_id_type& id);
    const prepared_block& resolve_publish(uint32_t block_num, const block_id_type& id,
                                          std::deque<prepared_block>& buffered);
    void     track_published(const prepared_block& block);
@@ -212,7 +203,7 @@ struct roborovski_writer_plugin_impl {
    void     start_commit();
    void     reap(bool block);
    void     settle();
-   void     adopt_commit(const commit_job& job, const perf_counts& counts);
+   void     adopt_commit(const commit_job& job);
    void     check_headroom();
    void     check_buffer_limit(uint64_t extra = 0) const;
    std::filesystem::path replay_abort_path() const { return buffer_dir / "replay-abort"; }
@@ -225,7 +216,7 @@ struct roborovski_writer_plugin_impl {
    uint64_t pending_bytes() const { return buffer->disk_bytes() + held_bytes; }
    void     update_first_block();
    uint32_t committed_head() const { return out->committed().head; }
-      void     log_progress();
+   void     log_progress();
 
    template <typename F>
    void guarded(const char* where, F&& f);
@@ -563,10 +554,11 @@ void roborovski_writer_plugin_impl::catch_up() {
                                          " but cannot name block " + std::to_string(n) +
                                          "; restore from a snapshot at or below block " +
                                          std::to_string(committed_head()) + " and replay");
-      publish(n, *id);
-      if (log_interval_s > 0)
-         if (auto b = chain.fetch_block_by_number(n))
-            perf_published.transactions += stored_transaction_count(*b);
+      perf_meter.built(publish(n, *id));
+      if (log_interval_s > 0) {
+         auto b = chain.fetch_block_by_number(n);
+         perf_meter.applied(n, b ? stored_transaction_count(*b) : 0);
+      }
    }
    commit();
 }
@@ -700,21 +692,22 @@ void roborovski_writer_plugin_impl::on_irreversible_block(const signed_block_ptr
    if (block_num <= queued_head()) {
       publish_unpublished();
       verify_committed(block_num, id);
+      perf_meter.stored(block_num);
+      log_progress();
       return;
    }
    notified_at[block_num] = now_us();
    if (live)
-      publish(block_num, id);
+      perf_meter.built(publish(block_num, id));
    else
       unpublished.emplace_back(block_num, id);
    if (log_interval_s > 0)
-      perf_published.transactions += stored_transaction_count(*block);
+      perf_meter.applied(block_num, stored_transaction_count(*block));
    if (live)
       commit();
    else if (++since_commit >= REPLAY_COMMIT_BLOCKS)
       start_commit();
-   if (log_interval_s > 0 && std::chrono::steady_clock::now() - perf_start >= std::chrono::seconds(log_interval_s))
-      log_progress();
+   log_progress();
 }
 
 void roborovski_writer_plugin_impl::verify_committed(uint32_t block_num, const block_id_type& id) {
@@ -767,7 +760,7 @@ const prepared_block& roborovski_writer_plugin_impl::resolve_publish(uint32_t bl
    return *block;
 }
 
-void roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_type& id) {
+build_counts roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_type& id) {
    reap(true);
    std::deque<prepared_block> buffered;
    const auto& block = resolve_publish(block_num, id, buffered);
@@ -777,15 +770,12 @@ void roborovski_writer_plugin_impl::publish(uint32_t block_num, const block_id_t
                                       hex(published_head_id.data(), 32));
    out->append(block);
    track_published(block);
+   return {1, block.action_count, block.raw_size, block.glob_max};
 }
 
 void roborovski_writer_plugin_impl::track_published(const prepared_block& block) {
    published_head    = block.block_num;
    published_head_id = to_hash(block.id);
-   perf_published.blocks += 1;
-   perf_published.actions += block.action_count;
-   perf_published.bytes += block.raw_size;
-   perf_published.glob = std::max(perf_published.glob, block.glob_max);
 }
 
 void roborovski_writer_plugin_impl::commit() {
@@ -799,12 +789,9 @@ void roborovski_writer_plugin_impl::commit() {
    auto       job        = out->stage_commit();
    out->run_commit(job);
    perf_commit_time += std::chrono::steady_clock::now() - committing;
-   perf_counts counts;
-   if (job.changed) {
-      counts       = std::exchange(perf_published, {.glob = perf_published.glob});
+   if (job.changed)
       since_commit = 0;
-   }
-   adopt_commit(job, counts);
+   adopt_commit(job);
 }
 
 void roborovski_writer_plugin_impl::start_commit() {
@@ -821,8 +808,7 @@ void roborovski_writer_plugin_impl::start_commit() {
       track_published(block);
    }
    unpublished.clear();
-   in_flight_counts   = std::exchange(perf_published, {.glob = perf_published.glob});
-   since_commit       = 0;
+   since_commit = 0;
    commit_thread->start([this] { in_flight->run(*out); });
    perf_commit_time += std::chrono::steady_clock::now() - staging;
 }
@@ -840,7 +826,7 @@ void roborovski_writer_plugin_impl::reap(bool block) {
    perf_commit_time += std::chrono::steady_clock::now() - waiting;
    const auto job = std::move(in_flight->commit);
    in_flight.reset();
-   adopt_commit(job, in_flight_counts);
+   adopt_commit(job);
 }
 
 void roborovski_writer_plugin_impl::settle() {
@@ -851,15 +837,10 @@ void roborovski_writer_plugin_impl::settle() {
    }
 }
 
-void roborovski_writer_plugin_impl::adopt_commit(const commit_job& job, const perf_counts& counts) {
+void roborovski_writer_plugin_impl::adopt_commit(const commit_job& job) {
    const uint32_t before = committed_head();
    if (!out->finish_commit(job))
       return;
-   perf_committed.blocks += counts.blocks;
-   perf_committed.actions += counts.actions;
-   perf_committed.transactions += counts.transactions;
-   perf_committed.bytes += counts.bytes;
-   perf_committed.glob = std::max(perf_committed.glob, counts.glob);
    const auto&   m         = out->committed();
    const int64_t done      = now_us();
    metrics.committed_block = m.head;
@@ -889,22 +870,19 @@ void roborovski_writer_plugin_impl::adopt_commit(const commit_job& job, const pe
 }
 
 void roborovski_writer_plugin_impl::log_progress() {
-   const auto   now  = std::chrono::steady_clock::now();
-   const auto   head = committed_head();
-   const double secs = std::chrono::duration<double>(now - perf_start).count();
-   progress_sample s;
-   s.committed    = head;
-   s.target       = std::max(live ? metrics.notified_block.load() : replay_target, head);
-   s.elapsed_s    = secs;
-   s.writer_s     = std::chrono::duration<double>(perf_writer_time).count();
-   s.commit_s     = std::chrono::duration<double>(perf_commit_time).count();
-   s.blocks       = perf_committed.blocks;
-   s.actions      = perf_committed.actions;
-   s.transactions = perf_committed.transactions;
-   s.bytes        = perf_committed.bytes;
-   s.glob         = perf_committed.glob;
+   const auto now = std::chrono::steady_clock::now();
+   if (log_interval_s == 0 || now - perf_start < std::chrono::seconds(log_interval_s))
+      return;
+   perf_meter.built(replay_compressor->take_built());
+   if (perf_meter.awaiting_build())
+      return;
+   auto s      = perf_meter.take();
+   s.committed = committed_head();
+   s.target    = std::max(live ? metrics.notified_block.load() : replay_target, s.block);
+   s.elapsed_s = std::chrono::duration<double>(now - perf_start).count();
+   s.writer_s  = std::chrono::duration<double>(perf_writer_time).count();
+   s.commit_s  = std::chrono::duration<double>(perf_commit_time).count();
    fc_ilog(_roborovski_writer_perf_log, "${line}", ("line", format_progress(s)));
-   perf_committed   = {.glob = perf_committed.glob};
    perf_writer_time = {};
    perf_commit_time = {};
    perf_start       = now;

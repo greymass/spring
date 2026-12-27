@@ -29,26 +29,26 @@ std::string format_bytes(uint64_t n) {
 std::string format_progress(const progress_sample& s) {
    char head[96];
    if (s.target > 0)
-      std::snprintf(head, sizeof(head), "Block: %" PRIu32 " / %" PRIu32 " (%.1f%%)", s.committed, s.target,
-                    100.0 * s.committed / s.target);
+      std::snprintf(head, sizeof(head), "Block: %" PRIu32 " / %" PRIu32 " (%.1f%%)", s.block, s.target,
+                    100.0 * s.block / s.target);
    else
-      std::snprintf(head, sizeof(head), "Block: %" PRIu32 " / ?", s.committed);
+      std::snprintf(head, sizeof(head), "Block: %" PRIu32 " / ?", s.block);
 
-   const int64_t bps = s.elapsed_s > 0 ? static_cast<int64_t>(s.blocks / s.elapsed_s) : 0;
-   double        per_bytes = 0, per_actions = 0, per_trxs = 0;
-   if (s.blocks > 0) {
-      per_bytes   = static_cast<double>(s.bytes) / s.blocks;
-      per_actions = static_cast<double>(s.actions) / s.blocks;
-      per_trxs    = static_cast<double>(s.transactions) / s.blocks;
+   const int64_t bps = s.elapsed_s > 0 ? static_cast<int64_t>((s.stored + s.applied) / s.elapsed_s) : 0;
+   char          counts[192];
+   if (s.stored > 0 && s.applied == 0 && s.built.blocks == 0) {
+      std::snprintf(counts, sizeof(counts), "already stored");
+   } else {
+      auto average = [](uint64_t n, uint64_t blocks) { return blocks > 0 ? static_cast<double>(n) / blocks : 0.0; };
+      std::snprintf(counts, sizeof(counts), "%s (%.0f B/blk) | %.1f acts/blk, %.1f txns/blk | glob: %" PRIu64,
+                    format_bytes(s.built.bytes).c_str(), average(s.built.bytes, s.built.blocks),
+                    average(s.built.actions, s.built.blocks), average(s.transactions, s.applied), s.built.glob);
    }
 
-   char tail[256];
-   std::snprintf(tail, sizeof(tail),
-                 "\t%" PRId64 " BPS | %s (%.0f B/blk) | %.1f acts/blk, %.1f txns/blk | glob: %" PRIu64
-                 " | writer: %.0f of %.0f ms | commit: %.0f ms",
-                 bps, format_bytes(s.bytes).c_str(), per_bytes, per_actions, per_trxs, s.glob, s.writer_s * 1000,
-                 s.elapsed_s * 1000, s.commit_s * 1000);
-   return std::string(head) + tail;
+   char tail[128];
+   std::snprintf(tail, sizeof(tail), " | writer: %.0f of %.0f ms | commit: %.0f ms | committed: %" PRIu32,
+                 s.writer_s * 1000, s.elapsed_s * 1000, s.commit_s * 1000, s.committed);
+   return std::string(head) + "\t" + std::to_string(bps) + " BPS | " + counts + tail;
 }
 
 uint64_t stored_transaction_count(const chain::signed_block& block) {

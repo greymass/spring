@@ -3,6 +3,7 @@
 #include <eosio/roborovski_writer_plugin/fault.hpp>
 
 #include <algorithm>
+#include <utility>
 
 namespace eosio::roborovski_writer {
 
@@ -103,6 +104,11 @@ std::vector<prepared_block*> compressor::wait() {
    return targets;
 }
 
+build_counts compressor::take_built() {
+   std::lock_guard g(mutex);
+   return std::exchange(built, {});
+}
+
 void compressor::run() {
    std::unique_lock g(mutex);
    for (;;) {
@@ -115,18 +121,20 @@ void compressor::run() {
       const bool skip = bool(error);
       g.unlock();
       std::exception_ptr failure;
+      build_counts       counts;
       if (!skip) {
          try {
             for (auto& j : jobs) {
                if (j.block) {
                   fault_point("replay_block_build", j.target->block_num);
-                  auto built = build_block(*j.block, j.id, j.onblock, j.traces);
-                  j.target->glob_min     = built.glob_min;
-                  j.target->glob_max     = built.glob_max;
-                  j.target->action_count = built.action_count;
-                  j.target->raw_size     = built.blob.size();
-                  j.target->abis         = std::move(built.abis);
-                  j.raw                 = std::move(built.blob);
+                  auto b = build_block(*j.block, j.id, j.onblock, j.traces);
+                  j.target->glob_min     = b.glob_min;
+                  j.target->glob_max     = b.glob_max;
+                  j.target->action_count = b.action_count;
+                  j.target->raw_size     = b.blob.size();
+                  j.target->abis         = std::move(b.abis);
+                  j.raw                  = std::move(b.blob);
+                  counts.add({1, j.target->action_count, j.target->raw_size, j.target->glob_max});
                }
                std::vector<char> c(ZSTD_compressBound(j.raw.size()));
                size_t n = ZSTD_compressCCtx(ctx, c.data(), c.size(), j.raw.data(), j.raw.size(), ZSTD_LEVEL);
@@ -146,6 +154,7 @@ void compressor::run() {
       returned.push_back(std::move(jobs));
       if (failure && !error)
          error = failure;
+      built.add(counts);
       finished += count;
       busy = false;
       work_done.notify_all();

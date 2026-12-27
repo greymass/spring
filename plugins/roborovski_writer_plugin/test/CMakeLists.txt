@@ -33,5 +33,7 @@ add_lr_test(NAME roborovski_writer_fork_if_test COMMAND tests/roborovski_writer_
 set_property(TEST roborovski_writer_fork_if_test PROPERTY SKIP_RETURN_CODE 77)
 add_lr_test(NAME roborovski_writer_cutover_test COMMAND tests/roborovski_writer_cutover_test.py -v ${UNSHARE})
 set_property(TEST roborovski_writer_cutover_test PROPERTY SKIP_RETURN_CODE 77)
+add_lr_test(NAME roborovski_writer_progress_test COMMAND tests/roborovski_writer_progress_test.py -v)
+set_property(TEST roborovski_writer_progress_test PROPERTY SKIP_RETURN_CODE 77)
 add_lr_test(NAME roborovski_writer_rotation_test COMMAND tests/roborovski_writer_rotation_test.py -v)
 set_property(TEST roborovski_writer_rotation_test PROPERTY SKIP_RETURN_CODE 77)

@@ -1,5 +1,6 @@
 #pragma once
 #include <eosio/roborovski_writer_plugin/buffer_log.hpp>
+#include <eosio/roborovski_writer_plugin/progress.hpp>
 
 #include <zstd.h>
 
@@ -37,6 +38,9 @@ public:
    // Returns the targets added since the last wait, all compressed; throws compression_exception if any failed.
    std::vector<prepared_block*> wait();
 
+   // Counts of the blocks built since the last call; safe while the worker runs.
+   build_counts take_built();
+
 private:
    void add(job&& j);
    void submit();
@@ -58,6 +62,7 @@ private:
    bool                          busy     = false;
    bool                          stopping = false;
    std::exception_ptr            error;
+   build_counts                  built;
    ZSTD_CCtx*                    ctx = nullptr;
    std::thread                   worker;
 };

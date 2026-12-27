@@ -193,6 +193,27 @@ BOOST_AUTO_TEST_CASE(worker_build_matches_inline) {
    BOOST_TEST(c.wait().empty());
 }
 
+BOOST_AUTO_TEST_CASE(built_counts_arrive_before_wait_and_reset) {
+   std::list<prepared_block> blocks;
+   compressor   c(4, 8);
+   build_counts seen, expected;
+   for (uint32_t i = 0; i < 40; ++i) {
+      auto f = fixture(i);
+      const auto b = build_block(*f.block, f.id, f.onblock, f.traces);
+      expected.add({1, b.action_count, b.blob.size(), b.glob_max});
+      enqueue(c, blocks.emplace_back(), std::move(f));
+   }
+   seen.add(c.take_built());
+   BOOST_TEST(seen.blocks >= 32u);
+   c.wait();
+   seen.add(c.take_built());
+   BOOST_TEST(seen.blocks == 40u);
+   BOOST_TEST(seen.actions == expected.actions);
+   BOOST_TEST(seen.bytes == expected.bytes);
+   BOOST_TEST(seen.glob == expected.glob);
+   BOOST_TEST(c.take_built().blocks == 0u);
+}
+
 BOOST_AUTO_TEST_CASE(traces_released_on_adding_thread) {
    std::list<prepared_block> blocks;
    std::vector<std::thread::id> freed_on;
