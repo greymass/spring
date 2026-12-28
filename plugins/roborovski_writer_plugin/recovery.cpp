@@ -46,6 +46,16 @@ std::vector<slice_dir> list_slice_dirs(const std::filesystem::path& base) {
    return dirs;
 }
 
+blocks_index_entry parse_index_entry(const char* buf) {
+   blocks_index_entry e;
+   e.block_num       = static_cast<uint32_t>(get_le(buf, 4));
+   e.offset          = get_le(buf + 4, 8);
+   e.compressed_size = static_cast<uint32_t>(get_le(buf + 12, 4));
+   e.glob_min        = get_le(buf + 16, 8);
+   e.glob_max        = get_le(buf + 24, 8);
+   return e;
+}
+
 std::optional<blocks_index_entry> read_index_entry(const std::filesystem::path& path, uint32_t i) {
    std::ifstream f(path, std::ios::binary);
    if (!f)
@@ -54,13 +64,24 @@ std::optional<blocks_index_entry> read_index_entry(const std::filesystem::path& 
    f.seekg(4 + static_cast<std::streamoff>(i) * INDEX_ENTRY_SIZE);
    if (!f.read(buf, sizeof(buf)))
       return std::nullopt;
-   blocks_index_entry e;
-   e.block_num       = static_cast<uint32_t>(get_le(buf, 4));
-   e.offset          = get_le(buf + 4, 8);
-   e.compressed_size = static_cast<uint32_t>(get_le(buf + 12, 4));
-   e.glob_min        = get_le(buf + 16, 8);
-   e.glob_max        = get_le(buf + 24, 8);
-   return e;
+   return parse_index_entry(buf);
+}
+
+std::optional<blocks_index_entry> find_index_entry(const std::filesystem::path& path, uint32_t block_num) {
+   std::ifstream f(path, std::ios::binary);
+   char          buf[4 + INDEX_ENTRY_SIZE];
+   if (!f || !f.read(buf, sizeof(buf)))
+      return std::nullopt;
+   const uint32_t count = static_cast<uint32_t>(get_le(buf, 4));
+   const uint32_t first = parse_index_entry(buf + 4).block_num;
+   if (block_num < first || block_num - first >= count ||
+       file_size_or_zero(path) < 4 + static_cast<uint64_t>(count) * INDEX_ENTRY_SIZE)
+      return std::nullopt;
+   f.seekg(4 + static_cast<std::streamoff>(block_num - first) * INDEX_ENTRY_SIZE);
+   if (!f.read(buf, INDEX_ENTRY_SIZE))
+      return std::nullopt;
+   const auto e = parse_index_entry(buf);
+   return e.block_num == block_num ? std::optional(e) : std::nullopt;
 }
 
 uint32_t read_index_count(const std::filesystem::path& path) {
@@ -82,14 +103,8 @@ std::optional<std::vector<blocks_index_entry>> load_index(const std::filesystem:
    if (bytes.size() < 4 + static_cast<size_t>(count) * INDEX_ENTRY_SIZE)
       return std::nullopt;
    std::vector<blocks_index_entry> out(count);
-   for (uint32_t i = 0; i < count; ++i) {
-      const char* e          = bytes.data() + 4 + static_cast<size_t>(i) * INDEX_ENTRY_SIZE;
-      out[i].block_num       = static_cast<uint32_t>(get_le(e, 4));
-      out[i].offset          = get_le(e + 4, 8);
-      out[i].compressed_size = static_cast<uint32_t>(get_le(e + 12, 4));
-      out[i].glob_min        = get_le(e + 16, 8);
-      out[i].glob_max        = get_le(e + 24, 8);
-   }
+   for (uint32_t i = 0; i < count; ++i)
+      out[i] = parse_index_entry(bytes.data() + 4 + static_cast<size_t>(i) * INDEX_ENTRY_SIZE);
    return out;
 }
 
@@ -416,14 +431,11 @@ std::pair<uint64_t, uint32_t> abi_committed_bounds(const std::filesystem::path& 
 hash_bytes block_id_from_record(const std::vector<char>& compressed) { return record_head_of(compressed).id; }
 
 hash_bytes read_stored_block_id(const std::filesystem::path& core_root, uint32_t block_num) {
-   const auto dir     = slice_path(core_root, slice_of(block_num));
-   const auto entries = load_index(dir / "blocks.index");
-   if (!entries || entries->empty())
+   const auto dir   = slice_path(core_root, slice_of(block_num));
+   const auto entry = find_index_entry(dir / "blocks.index", block_num);
+   if (!entry)
       throw data_corruption_exception("block " + std::to_string(block_num) + " is not indexed in " + dir.string());
-   const uint32_t first = entries->front().block_num;
-   if (block_num < first || block_num - first >= entries->size() || (*entries)[block_num - first].block_num != block_num)
-      throw data_corruption_exception("block " + std::to_string(block_num) + " is not indexed in " + dir.string());
-   return block_id_from_record(read_record(dir / "data.log", (*entries)[block_num - first].offset));
+   return block_id_from_record(read_record(dir / "data.log", entry->offset));
 }
 
 adoption find_adoption_boundary(const std::filesystem::path& base) {

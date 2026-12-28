@@ -272,6 +272,52 @@ BOOST_AUTO_TEST_CASE(restart_truncates_to_the_manifest_and_matches_an_uninterrup
    BOOST_TEST(std::memcmp(read_stored_block_id(core, 9990).data(), make_id(9990).data(), 32) == 0);
 }
 
+BOOST_AUTO_TEST_CASE(a_stored_block_id_is_read_only_through_its_own_index_entry) {
+   fc::temp_directory tmp;
+   const fs::path     core = tmp.path() / "core";
+   {
+      store s(core, core / "abis", {}, store_log);
+      append_range(s, 9990, 10020);
+      s.commit();
+   }
+   const auto same = [&](uint32_t stored, uint32_t want) {
+      return std::memcmp(read_stored_block_id(core, stored).data(), make_id(want).data(), 32) == 0;
+   };
+   for (uint32_t n = 9990; n <= 10020; ++n)
+      BOOST_TEST(same(n, n));
+   BOOST_CHECK_THROW(read_stored_block_id(core, 9989), data_corruption_exception);
+   BOOST_CHECK_THROW(read_stored_block_id(core, 10021), data_corruption_exception);
+
+   const auto index_path = core / slice_dir_name(1) / "blocks.index";
+   const auto intact     = bytes_of(index_path);
+   const auto entry_at   = [](uint32_t n) { return 4 + size_t(n - 10001) * INDEX_ENTRY_SIZE; };
+   const auto rewrite    = [&](const std::vector<char>& bytes) {
+      std::ofstream(index_path, std::ios::binary | std::ios::trunc).write(bytes.data(), bytes.size());
+   };
+
+   auto swapped = intact;
+   std::copy_n(intact.begin() + entry_at(10011) + 4, 8, swapped.begin() + entry_at(10010) + 4);
+   rewrite(swapped);
+   BOOST_TEST(!same(10010, 10010));
+   BOOST_TEST(same(10010, 10011));
+   BOOST_TEST(same(10009, 10009));
+
+   auto renumbered = intact;
+   put_le(renumbered.data() + entry_at(10010), 10011, 4);
+   rewrite(renumbered);
+   BOOST_CHECK_THROW(read_stored_block_id(core, 10010), data_corruption_exception);
+   BOOST_TEST(same(10009, 10009));
+
+   rewrite({intact.begin(), intact.end() - 1});
+   BOOST_CHECK_THROW(read_stored_block_id(core, 10009), data_corruption_exception);
+   rewrite({intact.begin(), intact.begin() + 4});
+   BOOST_CHECK_THROW(read_stored_block_id(core, 10001), data_corruption_exception);
+   rewrite({});
+   BOOST_CHECK_THROW(read_stored_block_id(core, 10001), data_corruption_exception);
+   fs::remove(index_path);
+   BOOST_CHECK_THROW(read_stored_block_id(core, 10001), data_corruption_exception);
+}
+
 BOOST_AUTO_TEST_CASE(a_commit_run_on_another_thread_covers_only_what_was_staged) {
    fc::temp_directory tmp;
    const fs::path     ref  = tmp.path() / "ref";
