@@ -175,6 +175,17 @@ def takeSnapshot(prodNode):
     return payload["snapshot_name"], payload["head_block_num"]
 
 
+def holdsNoHistory(store):
+    if not os.path.isdir(store):
+        return True
+    if any(d.startswith("history_") for d in os.listdir(store)):
+        return False
+    try:
+        return readManifest(store)["head"] == 0
+    except (OSError, AssertionError, struct.error):
+        return True
+
+
 def freshFromSnapshot(node, snapshot):
     node.removeDataDir()
     relaunch(node, f"--snapshot {snapshot}")
@@ -345,29 +356,58 @@ try:
     assert bindingChainID(os.path.join(store, "abis")) == chainID, f"{what}: the restart did not record the chain ID"
     Print(f"{what}: the restart recorded the chain ID in the ABI binding and kept the history")
 
-    what = "fresh core store and ABI cache from a snapshot"
+    what = "new core store and ABI cache from a snapshot"
     snapshot, snapHead = takeSnapshot(prodNode)
     Print(f"{what}: snapshot at block {snapHead}")
+    genesisCmd = snapWriter.cmd[:]
     shutil.rmtree(snapStore, ignore_errors=True)
-    freshFromSnapshot(snapWriter, snapshot)
-    waitCommitted(snapStore, prodNode.getIrreversibleBlockNum() + 3, what)
-    m, blocks, _, abiIndex = committedView(snapStore)
+    snapWriter.removeDataDir()
+    code = launchExpectingExit(snapWriter, {"--snapshot": snapshot}, 180)
+    snapWriter.cmd = genesisCmd[:]
+    assert code not in (None, 0), f"{what}: nodeos exit {code}, expected a refusal"
+    assert f"cannot start a new store at block {snapHead + 1}" in latestStderr(snapWriter), \
+        f"{what}: the log does not name block {snapHead + 1}"
+    assert holdsNoHistory(snapStore), f"{what}: the refused store holds history"
+    Print(f"{what}: refused with exit {code} and wrote no history")
+
+    what = "new core store and ABI cache from genesis"
+    shutil.rmtree(snapStore, ignore_errors=True)
+    snapWriter.removeDataDir()
+    assert snapWriter.relaunch(skipGenesis=False, timeout=120), f"{what}: nodeos did not start from genesis"
+    waitCommitted(snapStore, snapHead + 20, what)
+    m, blocks, _, _ = committedView(snapStore)
     checkContiguous(m, blocks, what)
-    assert min(blocks) == snapHead + 1, f"{what}: history starts at {min(blocks)}, expected {snapHead + 1}"
-    assert readManifest(snapStore)["abiFloor"] == snapHead, f"{what}: ABI floor is not the snapshot block"
-    entries = [struct.unpack_from("<IQQ", abiIndex, i * 20) for i in range(len(abiIndex) // 20)]
-    seeded = [e for e in entries if e[0] == snapHead]
-    assert seeded, f"{what}: no ABI was seeded at block {snapHead}"
-    assert f"history starts at block {snapHead + 1}" in latestStderr(snapWriter), f"{what}: no seed log line"
-    sliceStart = (snapHead // 10000) * 10000 + 1
-    assert any(d.startswith(f"history_{sliceStart:010d}-") for d in os.listdir(snapStore)), \
-        f"{what}: no partial first slice starting at {sliceStart}"
+    assert min(blocks) == 2, f"{what}: history starts at {min(blocks)}, expected 2"
+    assert readManifest(snapStore)["abiFloor"] == 0, f"{what}: the ABI floor is not 0"
+    assert "history starts at block 2" in latestStderr(snapWriter), f"{what}: no seed log line"
     verifyStore(snapStore, what, oracle)
-    Print(f"{what}: seeded {len(seeded)} ABIs at block {snapHead}, history from block {snapHead + 1}")
+    stop(snapWriter)
+    Print(f"{what}: history from block 2 through {readManifest(snapStore)['head']}")
+
+    what = "new core store on chain state past block 1"
+    kept = snapStore + ".kept"
+    os.rename(snapStore, kept)
+    code = launchExpectingExit(snapWriter, {}, 180)
+    snapWriter.cmd = genesisCmd[:]
+    assert code not in (None, 0), f"{what}: nodeos exit {code}, expected a refusal"
+    assert "cannot start a new store at block" in latestStderr(snapWriter), f"{what}: no refusal in the log"
+    assert holdsNoHistory(snapStore), f"{what}: the refused store holds history"
+    Print(f"{what}: refused with exit {code} and wrote no history")
+
+    what = "new core store from a snapshot below the block log's head"
+    snapWriter.removeDataDir(rmBlocks=False)
+    code = launchExpectingExit(snapWriter, {"--snapshot": snapshot}, 180)
+    snapWriter.cmd = genesisCmd[:]
+    log = latestStderr(snapWriter)
+    assert code not in (None, 0), f"{what}: nodeos exit {code}, expected a refusal"
+    assert "Roborovski writer failed in block start" in log, f"{what}: the refusal did not come from the first block"
+    assert f"cannot start a new store at block {snapHead + 1}" in log, f"{what}: the log does not name block {snapHead + 1}"
+    assert holdsNoHistory(snapStore), f"{what}: the refused store holds history"
+    shutil.rmtree(snapStore)
+    os.rename(kept, snapStore)
+    Print(f"{what}: refused with exit {code} and wrote no history")
 
     what = "snapshot too new to execute the first missing block"
-    waitCommitted(snapStore, snapHead + 20, what)
-    stop(snapWriter)
     stopped = readManifest(snapStore)["head"]
     while prodNode.getIrreversibleBlockNum() < stopped + 10:
         time.sleep(0.5)

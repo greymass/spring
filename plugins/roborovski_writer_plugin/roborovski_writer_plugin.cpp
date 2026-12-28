@@ -194,6 +194,7 @@ struct roborovski_writer_plugin_impl {
 
    void     catch_up();
    void     seed_abi_cache();
+   void     refuse_seed_above_genesis(uint32_t head) const;
    build_counts publish(uint32_t block_num, const block_id_type& id);
    const prepared_block& resolve_publish(uint32_t block_num, const block_id_type& id,
                                          std::deque<prepared_block>& buffered);
@@ -375,6 +376,8 @@ void roborovski_writer_plugin_impl::register_http() {
 void roborovski_writer_plugin_impl::plugin_startup() {
    if (failed)
       return;
+   if (needs_seed)
+      refuse_seed_above_genesis(chain_plug->chain().head().block_num());
    try {
       catch_up();
       commit();
@@ -591,11 +594,20 @@ void roborovski_writer_plugin_impl::on_block_start(uint32_t block_num) {
    onblock_trace.reset();
 }
 
+void roborovski_writer_plugin_impl::refuse_seed_above_genesis(uint32_t head) const {
+   EOS_ASSERT(head <= 1, chain::plugin_config_exception,
+              "Roborovski writer cannot start a new store at block ${b}: a new store starts from genesis, so start "
+              "nodeos with the chain's genesis.json and an empty data directory; a snapshot can only start nodeos "
+              "on a store that already holds history",
+              ("b", head + 1));
+}
+
 void roborovski_writer_plugin_impl::seed_abi_cache() {
-   reap(true);
-   needs_seed           = false;
    auto&          chain = chain_plug->chain();
    const uint32_t head  = chain.head().block_num();
+   refuse_seed_above_genesis(head);
+   reap(true);
+   needs_seed = false;
    const auto&    idx   = chain.db().get_index<account_index, by_name>();
    auto&          abis  = out->abis();
    size_t         count = 0;
@@ -611,7 +623,6 @@ void roborovski_writer_plugin_impl::seed_abi_cache() {
       abis.write({head, account.name.to_uint64_t(), std::move(*json)});
       ++count;
    }
-   out->set_abi_floor(head > 1 ? head : 0);
    fault_point("abi_initialized", head);
    check_headroom();
    out->commit();

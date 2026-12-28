@@ -96,10 +96,7 @@ echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governo
 
 ## Start a new store
 
-A new store needs no preparation beyond an empty or missing core storage directory.
-
-- **From a snapshot.** Start nodeos with `--snapshot`. On the first block, the plugin records every contract ABI in the snapshot into the ABI cache, valid from the snapshot's block, and core storage starts at the next block. Keep the snapshot: it is the only source for repairing history back to that height.
-- **From genesis.** Start nodeos with the chain's `genesis.json` and a blocks log or peers. Core storage starts at block 2.
+A new store starts from genesis, so it holds every block's history from block 2. Start nodeos with the chain's `genesis.json`, an empty data directory, an empty or missing core storage directory, and a blocks log or peers. A new store started from a snapshot or from chain state past block 1 stops nodeos with `cannot start a new store at block N`.
 
 On an existing store the plugin needs no special option: it reads its committed position from the store, discards what was written but not committed, and continues. Moving an existing store from trace_api mode to the plugin is a cutover, described in the Roborovski documentation.
 
