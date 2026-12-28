@@ -176,7 +176,7 @@ try:
     consumer, _ = start("actionindex", [actionindex, "--history-source", core, "--abi-source", abis,
                                         "--index-storage", os.path.join(dataDir, "actionindex.db"),
                                         "--http-listen", "none", "--http-socket", "none",
-                                        "--metrics-listen", "127.0.0.1:9412", "--sync-memory-gb", "1",
+                                        "--metrics-listen", "127.0.0.1:9412", "--memory-limit-gb", "2",
                                         "--pebble-cache-size-mb", "64", "--block-cache-size-mb", "64"])
     waitFor(lambda: gauge(9412, "actionindex_indexed_head_block") >= 30, 180, "actionindex to index block 30")
 
